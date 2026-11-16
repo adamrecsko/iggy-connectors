@@ -6,6 +6,7 @@
     "delta",
     "doris",
     "elasticsearch",
+    "fluss",
     "http",
     "iceberg",
     "influxdb",
