@@ -24,6 +24,7 @@ members = [
     "sinks/delta_sink",
     "sinks/doris_sink",
     "sinks/elasticsearch_sink",
+    "sinks/fluss_sink",
     "sinks/http_sink",
     "sinks/iceberg_sink",
     "sinks/influxdb_sink",

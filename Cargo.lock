@@ -6107,6 +6107,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "iggy_connector_fluss_sink"
+version = "0.1.0"
+dependencies = [
+ "arrow 59.3.3",
+ "async-trait",
+ "bytes",
+ "ctor 1.0.14",
+ "dtor 1.0.7",
+ "fluss-rs",
+ "humantime",
+ "iggy",
+ "iggy_common",
+ "iggy_connector_sdk",
+ "iggy_connector_testing",
+ "integration",
+ "reqwest 0.13.5",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "simd-json",
+ "testcontainers-modules",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "iggy_connector_fluss_source"
 version = "0.6.0"
 dependencies = [
