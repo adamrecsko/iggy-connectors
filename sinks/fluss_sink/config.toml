@@ -28,7 +28,8 @@ stream = "user_events"
 topics = ["users", "orders"]
 schema = "json"
 batch_length = 100
-poll_interval = "5ms"
+max_wait = "1s"
+min_count = 1
 consumer_group = "fluss_sink"
 
 [plugin_config]

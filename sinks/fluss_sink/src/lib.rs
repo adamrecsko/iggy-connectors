@@ -33,7 +33,7 @@ mod schema_catalog;
 mod static_schema;
 mod writer;
 pub(crate) use config::ResolvedFlussSinkConfig;
-pub use config::{FlussSinkConfig, PayloadFormat, RouterType, TableConfig};
+pub use config::{FlussSinkConfig, PayloadFormat, TableConfig};
 
 sink_connector!(FlussSink);
 
