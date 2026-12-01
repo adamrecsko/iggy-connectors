@@ -22,7 +22,7 @@ use fluss::metadata::TablePath;
 use iggy_connector_sdk::Error as ConnectorError;
 use thiserror::Error;
 
-use crate::{ResolvedFlussSinkConfig, config::RouterType, schema_catalog, writer};
+use crate::{ResolvedFlussSinkConfig, schema_catalog, writer};
 
 pub(crate) use multi_table::MultiTableRouter;
 pub(crate) use static_table::StaticTableRouter;
@@ -35,9 +35,10 @@ pub(crate) enum Router {
 
 impl Router {
     pub(crate) fn from_config(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Router {
-        match config.router_type {
-            RouterType::Static => Router::StaticTable(StaticTableRouter::new(connector_id, config)),
-            RouterType::Multi => Router::MultiTable(MultiTableRouter::new(connector_id, config)),
+        if config.dynamic_routing {
+            Router::MultiTable(MultiTableRouter::new(connector_id, config))
+        } else {
+            Router::StaticTable(StaticTableRouter::new(connector_id, config))
         }
     }
 }
@@ -117,13 +118,13 @@ mod tests {
     use iggy_connector_sdk::Error as ConnectorError;
 
     use super::{Error, Router};
-    use crate::{ResolvedFlussSinkConfig, config::RouterType, schema_catalog, writer::WriterError};
+    use crate::{ResolvedFlussSinkConfig, schema_catalog, writer::WriterError};
 
     #[test]
-    fn given_router_type_when_selecting_should_create_matching_router() {
+    fn given_dynamic_routing_when_selecting_should_create_matching_router() {
         let static_config = ResolvedFlussSinkConfig::default();
         let multi_config = ResolvedFlussSinkConfig {
-            router_type: RouterType::Multi,
+            dynamic_routing: true,
             ..ResolvedFlussSinkConfig::default()
         };
 

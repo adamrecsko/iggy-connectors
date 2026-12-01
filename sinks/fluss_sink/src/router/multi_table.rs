@@ -47,7 +47,7 @@ impl MultiTableRouter {
             connector_id,
             schema_catalog,
             auto_create_table: config.auto_create_table,
-            route_key: config.route_key.clone(),
+            route_key: config.dynamic_route_field.clone(),
         }
     }
 

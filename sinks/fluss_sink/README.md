@@ -36,7 +36,7 @@ operating system used by the runtime.
 
 ## Configuration
 
-The following example uses the default `static` router. See
+The following example uses the default static routing. See
 [`config.toml`](config.toml) for all available settings and table definitions.
 
 ```toml
@@ -53,12 +53,12 @@ stream = "user_events"
 topics = ["users", "orders"]
 schema = "json"
 batch_length = 100
-poll_interval = "5ms"
+max_wait = "1s"
+min_count = 1
 consumer_group = "fluss_sink"
 
 [plugin_config]
 bootstrap_servers = "127.0.0.1:9123"
-router_type = "static"
 verbose_logging = false
 target_database = "fluss"
 target_table = "iggy_messages"
@@ -76,10 +76,10 @@ fields are added because missing fields use the connector defaults.
 
 | Field                      | Type   | Default           | Description                                                                                                      |
 | -------------------------- | ------ | ----------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `router_type`              | enum   | `"static"`        | `static` writes to one target table; `multi` selects a table from each JSON payload.                             |
-| `route_key`                | string | `"table"`         | JSON string field containing `database.table` in `multi` mode.                                                   |
-| `target_database`          | string | `"fluss"`         | Target database in `static` mode. The database must already exist.                                               |
-| `target_table`             | string | `"iggy_messages"` | Target table in `static` mode.                                                                                   |
+| `dynamic_routing`          | bool   | `false`           | `false` writes to one target table; `true` selects a table from each JSON payload.                               |
+| `dynamic_route_field`      | string | `"table"`         | JSON string field containing `database.table` when `dynamic_routing = true`.                                     |
+| `target_database`          | string | `"fluss"`         | Target database for static routing. The database must already exist.                                             |
+| `target_table`             | string | `"iggy_messages"` | Target table for static routing.                                                                                 |
 | `auto_create_table`        | bool   | `false`           | Create missing tables. The static table is checked at startup; multi-table targets are checked when first used.  |
 | `include_metadata`         | bool   | `true`            | Include Iggy offset, timestamp, stream, topic, and partition columns in an automatically created static table.   |
 | `include_checksum`         | bool   | `true`            | Include the checksum column in an automatically created static table.                                            |
@@ -89,7 +89,7 @@ fields are added because missing fields use the connector defaults.
 
 `target_database`, `target_table`, `include_metadata`, `include_checksum`,
 `include_origin_timestamp`, and `payload_format` apply to static routing.
-`route_key` applies to multi-table routing. `tables` applies to automatic
+`dynamic_route_field` applies to dynamic routing. `tables` applies to automatic
 creation in either mode.
 
 ### Per-table creation settings
@@ -166,7 +166,7 @@ security_sasl_password = "replace-with-secret"
 
 ### Static table
 
-`router_type = "static"` is the default. Every message goes to
+`dynamic_routing = false` is the default. Every message goes to
 `target_database.target_table`. The sink loads an existing table or, when
 `auto_create_table = true`, creates it during startup using the schema below.
 It converts each message into one row containing the configured Iggy metadata
@@ -179,14 +179,14 @@ record batch.
 
 ### Multiple tables
 
-Set `router_type = "multi"` to route each JSON message by `route_key`. The
+Set `dynamic_routing = true` to route each JSON message by `dynamic_route_field`. The
 field must contain a string in `database.table` form. For example:
 
 ```toml
 [plugin_config]
 bootstrap_servers = "127.0.0.1:9123"
-router_type = "multi"
-route_key = "table"
+dynamic_routing = true
+dynamic_route_field = "table"
 auto_create_table = true
 
 [plugin_config.tables."fluss.orders"]
@@ -218,7 +218,7 @@ nulls, such as a primary key column, fails the conversion of every message
 for that table in the batch. The sink skips those messages and counts them
 as errors.
 
-The `route_key` value comes from the message payload, and the sink does not
+The `dynamic_route_field` value comes from the message payload, and the sink does not
 restrict it to the tables listed in `tables`. With `auto_create_table = true`,
 any producer that can write to the stream can make the sink create tables in
 any existing database. The sink also keeps one writer and one schema per
