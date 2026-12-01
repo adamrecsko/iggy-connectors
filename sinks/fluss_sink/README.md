@@ -207,6 +207,17 @@ Nested JSON objects and arrays become corresponding Fluss fields. Later
 messages use the cached schema; the sink does not evolve an existing table.
 Payload fields absent from that schema are ignored.
 
+Each JSON value is decoded as the type of its column in that schema. A JSON
+number or boolean becomes text only when its column is `STRING`, for example
+`42` is stored as `"42"`. In a column of any other type it is decoded as that
+type. A value that cannot be decoded as its column type, for example `"abc"`
+or `true` for an `INT` column, is written as null, and the rest of the row
+is kept. The sink
+does not count or log these nulls. A null in a column that does not allow
+nulls, such as a primary key column, fails the conversion of every message
+for that table in the batch. The sink skips those messages and counts them
+as errors.
+
 The `route_key` value comes from the message payload, and the sink does not
 restrict it to the tables listed in `tables`. With `auto_create_table = true`,
 any producer that can write to the stream can make the sink create tables in

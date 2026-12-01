@@ -154,7 +154,8 @@ fn to_record_batch(
 ) -> Result<Option<RecordBatch>, Error> {
     let mut decoder = ReaderBuilder::new(schema)
         .with_strict_mode(false)
-        .with_ignore_type_conflicts(false)
+        .with_coerce_primitive(true)
+        .with_ignore_type_conflicts(true)
         .build_decoder()
         .map_err(|err| Error::FailedToCreateRecordBatch {
             reason: err.to_string(),
@@ -294,6 +295,7 @@ mod tests {
     };
 
     use arrow::{
+        array::{Array, Int64Array, StringArray},
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
@@ -550,14 +552,74 @@ mod tests {
     }
 
     #[test]
-    fn given_invalid_json_field_type_when_decoding_should_return_batch_error() {
+    fn given_invalid_json_field_type_when_decoding_should_set_null_to_that_field() {
         let schema =
             std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
 
-        let error = to_record_batch(&[json_message(1, r#"{"id":"not an integer"}"#)], schema)
-            .expect_err("Type conflict should fail");
+        let record = to_record_batch(
+            &[
+                json_message(1, r#"{"id":"not an integer"}"#),
+                json_message(2, r#"{"id":100}"#),
+            ],
+            schema,
+        )
+        .expect("should not fail")
+        .expect("should be some");
+
+        let ids = record
+            .column_by_name("id")
+            .expect("id column should exist")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id should be Int64");
+
+        assert!(ids.is_null(0));
+        assert_eq!(ids.value(1), 100);
+    }
+
+    #[test]
+    fn given_invalid_json_type_in_non_nullable_field_when_decoding_should_return_batch_error() {
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+
+        let error = to_record_batch(
+            &[
+                json_message(1, r#"{"id":"not an integer","name":"first"}"#),
+                json_message(2, r#"{"id":100,"name":"second"}"#),
+            ],
+            schema,
+        )
+        .expect_err("Null from a type conflict in a non-nullable field should fail");
 
         assert!(matches!(error, Error::FailedToCreateRecordBatch { .. }));
+    }
+
+    #[test]
+    fn given_json_number_and_bool_for_string_field_when_decoding_should_coerce_to_string() {
+        let schema =
+            std::sync::Arc::new(Schema::new(vec![Field::new("code", DataType::Utf8, true)]));
+
+        let record = to_record_batch(
+            &[
+                json_message(1, r#"{"code":42}"#),
+                json_message(2, r#"{"code":true}"#),
+            ],
+            schema,
+        )
+        .expect("should not fail")
+        .expect("should be some");
+
+        let codes = record
+            .column_by_name("code")
+            .expect("code column should exist")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("code should be Utf8");
+
+        assert_eq!(codes.value(0), "42");
+        assert_eq!(codes.value(1), "true");
     }
 
     #[test]
