@@ -33,18 +33,10 @@ pub enum PayloadFormat {
     Text,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouterType {
-    #[default]
-    Static,
-    Multi,
-}
-
 const DEFAULT_FLUSS_WRITER_RETRIES: i32 = 3;
 const DEFAULT_TARGET_DATABASE: &str = "fluss";
 const DEFAULT_TARGET_TABLE: &str = "iggy_messages";
-const DEFAULT_ROUTE_KEY: &str = "table";
+const DEFAULT_DYNAMIC_ROUTE_FIELD: &str = "table";
 const DEFAULT_AUTO_CREATE_TABLE: bool = false;
 const DEFAULT_INCLUDE_METADATA: bool = true;
 const DEFAULT_INCLUDE_CHECKSUM: bool = true;
@@ -76,8 +68,8 @@ pub struct FlussSinkConfig {
     pub include_checksum: Option<bool>,
     pub include_origin_timestamp: Option<bool>,
     pub payload_format: Option<PayloadFormat>,
-    pub route_key: Option<String>,
-    pub router_type: Option<RouterType>,
+    pub dynamic_routing: Option<bool>,
+    pub dynamic_route_field: Option<String>,
     pub tables: Option<HashMap<String, TableConfig>>,
     pub verbose_logging: Option<bool>,
 }
@@ -135,8 +127,8 @@ pub(crate) struct ResolvedFlussSinkConfig {
     pub(crate) include_checksum: bool,
     pub(crate) include_origin_timestamp: bool,
     pub(crate) payload_format: PayloadFormat,
-    pub(crate) route_key: String,
-    pub(crate) router_type: RouterType,
+    pub(crate) dynamic_routing: bool,
+    pub(crate) dynamic_route_field: String,
     pub(crate) tables: HashMap<String, TableConfig>,
     pub(crate) verbose_logging: bool,
 }
@@ -155,8 +147,8 @@ impl Default for ResolvedFlussSinkConfig {
             include_checksum: DEFAULT_INCLUDE_CHECKSUM,
             include_origin_timestamp: DEFAULT_INCLUDE_TIMESTAMP,
             payload_format: PayloadFormat::default(),
-            route_key: DEFAULT_ROUTE_KEY.to_owned(),
-            router_type: RouterType::default(),
+            dynamic_routing: false,
+            dynamic_route_field: DEFAULT_DYNAMIC_ROUTE_FIELD.to_owned(),
             tables: HashMap::new(),
             verbose_logging: false,
         }
@@ -237,8 +229,10 @@ impl From<FlussSinkConfig> for ResolvedFlussSinkConfig {
                 .include_origin_timestamp
                 .unwrap_or(defaults.include_origin_timestamp),
             payload_format: config.payload_format.unwrap_or(defaults.payload_format),
-            route_key: config.route_key.unwrap_or(defaults.route_key),
-            router_type: config.router_type.unwrap_or(defaults.router_type),
+            dynamic_routing: config.dynamic_routing.unwrap_or(defaults.dynamic_routing),
+            dynamic_route_field: config
+                .dynamic_route_field
+                .unwrap_or(defaults.dynamic_route_field),
             tables: config.tables.unwrap_or(defaults.tables),
             verbose_logging: config.verbose_logging.unwrap_or(defaults.verbose_logging),
         }
@@ -437,5 +431,21 @@ mod tests {
         assert!(!explicit_config.auto_create_table);
         assert!(!explicit_config.include_metadata);
         assert!(explicit_config.verbose_logging);
+    }
+
+    #[test]
+    fn given_dynamic_routing_settings_when_resolving_should_preserve_values() {
+        let default_config = ResolvedFlussSinkConfig::from(FlussSinkConfig::default());
+        let config: FlussSinkConfig = serde_json::from_value(json!({
+            "dynamic_routing": true,
+            "dynamic_route_field": "destination"
+        }))
+        .expect("Dynamic routing settings should deserialize");
+        let config = ResolvedFlussSinkConfig::from(config);
+
+        assert!(!default_config.dynamic_routing);
+        assert_eq!(default_config.dynamic_route_field, "table");
+        assert!(config.dynamic_routing);
+        assert_eq!(config.dynamic_route_field, "destination");
     }
 }

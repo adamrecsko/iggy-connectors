@@ -40,7 +40,7 @@ const TABLE_CREATION_TIMEOUT_S: u64 = 10;
 
 const ENV_SINK_BOOTSTRAP_SERVERS: &str =
     "IGGY_CONNECTORS_SINK_FLUSS_PLUGIN_CONFIG_BOOTSTRAP_SERVERS";
-const ENV_SINK_ROUTER_TYPE: &str = "IGGY_CONNECTORS_SINK_FLUSS_PLUGIN_CONFIG_ROUTER_TYPE";
+const ENV_SINK_DYNAMIC_ROUTING: &str = "IGGY_CONNECTORS_SINK_FLUSS_PLUGIN_CONFIG_DYNAMIC_ROUTING";
 const ENV_SINK_TARGET_TABLE: &str = "IGGY_CONNECTORS_SINK_FLUSS_PLUGIN_CONFIG_TARGET_TABLE";
 const ENV_SINK_PAYLOAD_FORMAT: &str = "IGGY_CONNECTORS_SINK_FLUSS_PLUGIN_CONFIG_PAYLOAD_FORMAT";
 const ENV_SINK_STREAMS_0_STREAM: &str = "IGGY_CONNECTORS_SINK_FLUSS_STREAMS_0_STREAM";
@@ -79,21 +79,21 @@ pub async fn poll_log_rows(
 
 pub struct FlussSinkFixture {
     cluster: FlussCluster,
-    router_type: &'static str,
+    dynamic_routing: bool,
     target_table: &'static str,
     payload_format: &'static str,
 }
 
 impl FlussSinkFixture {
     async fn setup_with(
-        router_type: &'static str,
+        dynamic_routing: bool,
         target_table: &'static str,
         payload_format: &'static str,
     ) -> Result<Self, TestBinaryError> {
         let cluster = FlussCluster::new(DEFAULT_FLUSS_VERSION).await?;
         Ok(Self {
             cluster,
-            router_type,
+            dynamic_routing,
             target_table,
             payload_format,
         })
@@ -195,7 +195,7 @@ impl FlussSinkFixture {
 #[async_trait]
 impl TestFixture for FlussSinkFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        Self::setup_with("static", DEFAULT_SINK_TABLE, "json").await
+        Self::setup_with(false, DEFAULT_SINK_TABLE, "json").await
     }
 
     fn connectors_runtime_envs(&self) -> HashMap<String, String> {
@@ -209,8 +209,8 @@ impl TestFixture for FlussSinkFixture {
                 self.target_table.to_string(),
             ),
             (
-                ENV_SINK_ROUTER_TYPE.to_string(),
-                self.router_type.to_string(),
+                ENV_SINK_DYNAMIC_ROUTING.to_string(),
+                self.dynamic_routing.to_string(),
             ),
             (
                 ENV_SINK_PAYLOAD_FORMAT.to_string(),
@@ -253,7 +253,7 @@ impl std::ops::Deref for FlussMultiSinkFixture {
 #[async_trait]
 impl TestFixture for FlussMultiSinkFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        FlussSinkFixture::setup_with("multi", DEFAULT_SINK_TABLE, "json")
+        FlussSinkFixture::setup_with(true, DEFAULT_SINK_TABLE, "json")
             .await
             .map(Self)
     }
@@ -353,7 +353,7 @@ impl FlussPrimaryKeySinkFixture {
 #[async_trait]
 impl TestFixture for FlussPrimaryKeySinkFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        let fixture = FlussSinkFixture::setup_with("multi", PRIMARY_KEY_SINK_TABLE, "json")
+        let fixture = FlussSinkFixture::setup_with(true, PRIMARY_KEY_SINK_TABLE, "json")
             .await
             .map(Self)?;
         fixture.create_test_table().await?;
@@ -424,7 +424,7 @@ impl FlussPartitionedSinkFixture {
 #[async_trait]
 impl TestFixture for FlussPartitionedSinkFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        FlussSinkFixture::setup_with("multi", PARTITIONED_SINK_TABLE, "json")
+        FlussSinkFixture::setup_with(true, PARTITIONED_SINK_TABLE, "json")
             .await
             .map(Self)
     }
@@ -447,7 +447,7 @@ impl std::ops::Deref for FlussByteaSinkFixture {
 #[async_trait]
 impl TestFixture for FlussByteaSinkFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        FlussSinkFixture::setup_with("static", BYTEA_SINK_TABLE, "bytea")
+        FlussSinkFixture::setup_with(false, BYTEA_SINK_TABLE, "bytea")
             .await
             .map(Self)
     }
@@ -504,7 +504,7 @@ impl FlussStaticPrimaryKeySinkFixture {
 #[async_trait]
 impl TestFixture for FlussStaticPrimaryKeySinkFixture {
     async fn setup() -> Result<Self, TestBinaryError> {
-        FlussSinkFixture::setup_with("static", STATIC_PRIMARY_KEY_SINK_TABLE, "json")
+        FlussSinkFixture::setup_with(false, STATIC_PRIMARY_KEY_SINK_TABLE, "json")
             .await
             .map(Self)
     }

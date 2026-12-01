@@ -30,12 +30,12 @@ stream = "user_events"
 topics = ["users", "orders"]
 schema = "json"
 batch_length = 100
-poll_interval = "5ms"
+max_wait = "1s"
+min_count = 1
 consumer_group = "fluss_sink"
 
 [plugin_config]
 bootstrap_servers = "127.0.0.1:9123"
-router_type = "static"
 target_database = "fluss"
 target_table = "iggy_messages"
 auto_create_table = true
@@ -51,10 +51,10 @@ verbose_logging = false
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `bootstrap_servers` | string | `127.0.0.1:9123` | Fluss coordinator address |
-| `router_type` | string | `static` | `static` writes to one table. `multi` selects a table from each JSON payload |
-| `route_key` | string | `table` | JSON string field with `database.table`, for `multi` mode |
-| `target_database` | string | `fluss` | Target database, for `static` mode |
-| `target_table` | string | `iggy_messages` | Target table, for `static` mode |
+| `dynamic_routing` | bool | `false` | `false` writes to one table. `true` selects a table from each JSON payload |
+| `dynamic_route_field` | string | `table` | JSON string field with `database.table`, for dynamic routing |
+| `target_database` | string | `fluss` | Target database, for static routing |
+| `target_table` | string | `iggy_messages` | Target table, for static routing |
 | `auto_create_table` | bool | `false` | Create missing tables |
 | `include_metadata` | bool | `true` | Add Iggy offset, timestamp, stream, topic, and partition columns to a created static table |
 | `include_checksum` | bool | `true` | Add the checksum column to a created static table |
@@ -66,10 +66,10 @@ Add a `[plugin_config.tables."database.table"]` section to set `primary_keys`, `
 
 ## Routing Modes
 
-- **`static`** (default): every message goes to `target_database.target_table`. The sink loads the table, or creates it at start-up when `auto_create_table = true`.
+- **Static routing** (default, `dynamic_routing = false`): every message goes to `target_database.target_table`. The sink loads the table, or creates it at start-up when `auto_create_table = true`.
 Each message becomes one row with the configured Iggy metadata columns and a `payload` column.
 An existing table can list its columns in any order. The sink fails at start-up when a column has an unsupported name or type.
-- **`multi`**: the sink reads `route_key` from each JSON message and writes the message to that table.
+- **Dynamic routing** (`dynamic_routing = true`): the sink reads `dynamic_route_field` from each JSON message and writes the message to that table.
 For an existing table, the sink loads the Fluss schema.
 For a missing table with automatic creation, the sink infers the columns from the first batch for that table.
 The sink does not change the schema of an existing table. For a primary-key table, a `STRING` `op` column with value `"d"` deletes the row. Every other value upserts the row.
@@ -80,6 +80,6 @@ The sink takes the table name from the payload and does not restrict it to the t
 
 The sink waits for Fluss to acknowledge every row before `consume` returns. The Fluss writer retries transient failures, and with `writer_enable_idempotence = true` Fluss removes duplicate retried batches.
 
-A message that the sink cannot convert or route is skipped. The other messages of the batch are still written, and the batch returns an error. In `multi` mode, a type conflict in one message makes the sink skip every message for that table in the batch.
+A message that the sink cannot convert or route is skipped. The other messages of the batch are still written, and the batch returns an error. With dynamic routing, a JSON value that cannot be decoded as its column type is written as null, and the rest of the row is kept. The sink does not count or log these nulls. A null in a column that does not allow nulls, such as a primary key column, makes the sink skip every message for that table in the batch.
 
 The runtime commits Iggy offsets on read and does not replay a failed batch. See [sink guide](/docs/connectors/sinks/sink#sample-implementation). End-to-end at-least-once delivery is therefore not guaranteed. A failed flush can leave some rows of the batch stored in Fluss.
