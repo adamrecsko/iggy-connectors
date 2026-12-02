@@ -91,27 +91,38 @@ With `include_metadata = true`, the table must contain these writable columns:
 
 String header keys keep their names unless prefixed with `~` or non-UTF-8; other keys use `~<kind>:<value>` names such as `~int32:1`. Text and typed header values become strings, binary or non-UTF-8 values become `{"data":"<base64>","iggy_header_encoding":"base64"}`, and missing headers become an empty object. `messages_metadata.current_offset` is a poll high-water mark and is not used as the row offset or a batch identity.
 
-Example table for mapped mode:
+The example below creates a new target ScopeDB table for mapped mode (with metadata and headers enabled) via the ScopeDB Catalog API. `PUT` replaces the entire table definition and clears omitted fields or columns; to update an existing table, `GET` the same URL first and apply the modified full definition (optionally setting `If-Match` to the returned `ETag`).
 
-```sql
-CREATE TABLE events (
-    id int,
-    event string,
-    iggy_stream string,
-    iggy_topic string,
-    iggy_partition_id uint,
-    iggy_offset uint,
-    iggy_timestamp timestamp,
-    iggy_id string,
-    iggy_headers object
-);
+The `scopedb`, `public`, and `events` path segments (and JSON `"name"`) must match the connector's `database`, `schema`, and `table` settings, or startup fails when fetching the table from the catalog:
+
+```bash
+export SCOPEDB_ENDPOINT="https://<workspace-endpoint>"
+export SCOPEDB_API_KEY="<api-key>"
+
+curl -X PUT "$SCOPEDB_ENDPOINT/v1/catalog/databases/scopedb/schemas/public/tables/events" \
+  -H "Authorization: Bearer $SCOPEDB_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "events",
+    "columns": [
+      {"name": "id", "data_type": "int"},
+      {"name": "event", "data_type": "string"},
+      {"name": "iggy_stream", "data_type": "string"},
+      {"name": "iggy_topic", "data_type": "string"},
+      {"name": "iggy_partition_id", "data_type": "uint"},
+      {"name": "iggy_offset", "data_type": "uint"},
+      {"name": "iggy_timestamp", "data_type": "timestamp"},
+      {"name": "iggy_id", "data_type": "string"},
+      {"name": "iggy_headers", "data_type": "object"}
+    ]
+  }'
 ```
 
 ## Failures and delivery semantics
 
 The SDK splits requests at the configured byte and row limits. Only validated HTTP 429 admission refusals retry by default, using bounded exponential backoff and `Retry-After`. HTTP 5xx, lost responses, and invalid success counts are ambiguous and are not replayed by default. Client-side write timeouts are never automatically replayed, including when `retry_ambiguous = true`. The connector adds no HTTP retry middleware or redirects that could replay a write behind the SDK's back.
 
-Modern ScopeDB errors describe a whole failed request, so the connector fails that batch without trying to parse row indexes from diagnostic text.
+Modern ScopeDB errors describe a whole failed request, so the connector fails that entire append request (up to `batch_size` rows, default `100`, or the `max_request_bytes` split limit) without trying to parse row indexes from diagnostic text. Under `at_most_once` delivery, valid sibling rows in that failed request are not redelivered, so a larger `batch_size` increases the number of valid rows lost per bad row.
 
 When an older response supplies a complete, atomic rejection with structured row errors, those indexes identify rows known to be invalid. The connector deduplicates the indexes, logs and drops those rows, then appends the remaining rows from that request once more. Successful sibling requests are never replayed. Truncated or out-of-range row errors do not authorize this recovery. A second row-error response fails the remaining rows instead of starting an unbounded filtering loop.
 
@@ -119,7 +130,7 @@ Every local rejection and terminal failed/unconfirmed row is logged with stream,
 
 This connector uses the runtime's default `at_most_once` delivery mode, which commits consumer group offsets during polling (`OnRead`), before the sink persists messages. Failed consume calls are logged, and consumption continues without automatically redelivering failed batches. If ScopeDB remains unavailable, subsequent batches can also be lost. A crash after offset commit can lose unpersisted messages. Split requests can partially succeed.
 
-The connector does not implement the runtime's `at_least_once` delivery contract; configuring that mode fails startup. Use the source metadata for reconciliation and downstream deduplication.
+The connector does not implement the runtime's `at_least_once` delivery contract; setting `[delivery]` with `guarantee = "at_least_once"` fails startup. Keep `include_metadata = true` and use `(iggy_stream, iggy_topic, iggy_partition_id, iggy_offset)` for reconciliation and downstream deduplication.
 
 ## Build and verification
 
