@@ -103,7 +103,7 @@ impl MultiTableRouter {
                 }
             };
 
-            let batch = match to_record_batch(&messages, Arc::clone(&entry.schema)) {
+            let batch = match to_record_batch(&messages, Arc::clone(&entry.arrow_schema)) {
                 Ok(batch) => batch,
                 Err(error) => {
                     outcome.stat.errors += message_count as u64;

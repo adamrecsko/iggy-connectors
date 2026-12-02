@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fluss::metadata::{TableDescriptor, TablePath};
 use iggy_connector_sdk::{ConsumedMessage, MessagesMetadata, TopicMetadata};
@@ -35,6 +35,12 @@ use crate::{
 };
 
 #[derive(Debug)]
+struct StaticTable {
+    layout: StaticTableLayout,
+    entry: Arc<SchemaEntry>,
+}
+
+#[derive(Debug)]
 pub(crate) struct StaticTableRouter {
     connector_id: u32,
     table_path: TablePath,
@@ -42,8 +48,7 @@ pub(crate) struct StaticTableRouter {
     extra_columns: Vec<ColumnKind>,
     payload_format: PayloadFormat,
     table_config: Option<TableConfig>,
-    layout: Option<StaticTableLayout>,
-    entry: Option<Arc<SchemaEntry>>,
+    table: Mutex<Option<Arc<StaticTable>>>,
 }
 
 impl StaticTableRouter {
@@ -62,12 +67,11 @@ impl StaticTableRouter {
             ),
             payload_format: config.payload_format,
             table_config,
-            layout: None,
-            entry: None,
+            table: Mutex::default(),
         }
     }
 
-    pub(crate) async fn init(&mut self, writer: &impl TableWriter) -> Result<(), Error> {
+    async fn cache_table(&self, writer: &impl TableWriter) -> Result<Arc<StaticTable>, Error> {
         let schema_catalog = SchemaCatalog::default();
 
         let entry = match schema_catalog
@@ -104,15 +108,25 @@ impl StaticTableRouter {
             }
         };
 
-        let layout = StaticTableLayout::new(Arc::clone(&entry.schema), self.payload_format)
+        let layout = StaticTableLayout::new(Arc::clone(&entry.arrow_schema), self.payload_format)
             .map_err(|error| Error::Init {
-                reason: format!(
-                    "Table {} does not match the static table layout: {error}",
-                    self.table_path
-                ),
-            })?;
-        self.layout = Some(layout);
-        self.entry = Some(entry);
+            reason: format!(
+                "Table {} does not match the static table layout: {error}",
+                self.table_path
+            ),
+        })?;
+
+        let table = Arc::new(StaticTable { layout, entry });
+        *self.table.lock().expect("table cache is poisoned") = Some(Arc::clone(&table));
+        Ok(table)
+    }
+
+    fn evict_table(&self) {
+        *self.table.lock().expect("table cache is poisoned") = None;
+    }
+
+    pub(crate) async fn init(&self, writer: &impl TableWriter) -> Result<(), Error> {
+        self.cache_table(writer).await?;
         Ok(())
     }
 
@@ -133,18 +147,31 @@ impl StaticTableRouter {
         let message_count = messages.len();
 
         let mut stat = Stat::default();
-        let (Some(schema_entry), Some(layout)) = (self.entry.as_ref(), self.layout.as_ref()) else {
-            stat.errors += message_count as u64;
-            return RouteOutcome {
-                stat,
-                last_error: Some(Error::Init {
-                    reason: format!("Router for table {} is not initialized", self.table_path),
-                }),
-            };
+        let cached_table = self.table.lock().expect("table cache is poisoned").clone();
+        let table = match cached_table {
+            Some(table) => table,
+            None => match self.cache_table(writer).await {
+                Ok(table) => table,
+                Err(error) => {
+                    warn!(
+                        "Fluss sink ID {}: Skipping {message_count} messages for table '{}', table could not be resolved: {error}",
+                        self.connector_id, self.table_path
+                    );
+                    stat.errors += message_count as u64;
+                    return RouteOutcome {
+                        stat,
+                        last_error: Some(error),
+                    };
+                }
+            },
         };
 
-        let mut builder =
-            StaticTableBatchBuilder::new(self.payload_format, context, layout, message_count);
+        let mut builder = StaticTableBatchBuilder::new(
+            self.payload_format,
+            context,
+            &table.layout,
+            message_count,
+        );
         for message in messages {
             if let Err(error) = builder.append(message) {
                 error!(
@@ -179,7 +206,7 @@ impl StaticTableRouter {
         match writer
             .write_to_table(
                 &self.table_path,
-                &schema_entry.table_descriptor,
+                &table.entry.table_descriptor,
                 record_batch,
             )
             .await
@@ -188,6 +215,7 @@ impl StaticTableRouter {
             Err(error) => {
                 if matches!(error, WriterError::TableNotFound { .. }) {
                     writer.evict_writer(&self.table_path);
+                    self.evict_table();
                     warn!(
                         "Fluss sink ID {}:  Table cache evicted '{}' because of TableNotFound. The table could have been dropped after the creation.",
                         self.connector_id, self.table_path
@@ -417,7 +445,7 @@ mod tests {
     #[test]
     fn given_auto_create_enabled_when_initializing_should_create_expected_table() {
         let config = test_config();
-        let mut router = StaticTableRouter::new(1, &config);
+        let router = StaticTableRouter::new(1, &config);
         let writer = RecordingWriter::default();
 
         run_async(router.init(&writer)).expect("Router should initialize");
@@ -442,7 +470,7 @@ mod tests {
             auto_create_table: false,
             ..test_config()
         };
-        let mut router = StaticTableRouter::new(1, &config);
+        let router = StaticTableRouter::new(1, &config);
         let writer = RecordingWriter::default();
 
         let error = run_async(router.init(&writer)).expect_err("Router initialization should fail");
@@ -459,7 +487,7 @@ mod tests {
 
     #[test]
     fn given_table_creation_failure_when_initializing_should_return_writer_error() {
-        let mut router = StaticTableRouter::new(1, &test_config());
+        let router = StaticTableRouter::new(1, &test_config());
         let writer = RecordingWriter {
             fail_table_creation: true,
             ..RecordingWriter::default()
@@ -476,7 +504,7 @@ mod tests {
     #[test]
     fn given_valid_messages_when_routing_should_write_batch_with_context_and_return_success_stats()
     {
-        let mut router = StaticTableRouter::new(1, &test_config());
+        let router = StaticTableRouter::new(1, &test_config());
         let writer = RecordingWriter::default();
         let messages = vec![
             test_message(101, Payload::Text("first".to_string())),
@@ -533,7 +561,7 @@ mod tests {
 
     #[test]
     fn given_only_invalid_messages_when_routing_should_not_write_empty_batch() {
-        let mut router = StaticTableRouter::new(1, &test_config());
+        let router = StaticTableRouter::new(1, &test_config());
         let writer = RecordingWriter::default();
         let messages = vec![
             test_message(101, Payload::Raw(vec![0xff])),
@@ -567,7 +595,7 @@ mod tests {
 
     #[test]
     fn given_invalid_and_valid_messages_when_routing_should_skip_invalid_message() {
-        let mut router = StaticTableRouter::new(1, &test_config());
+        let router = StaticTableRouter::new(1, &test_config());
         let writer = RecordingWriter::default();
         let messages = vec![
             test_message(101, Payload::Raw(vec![0xff])),
@@ -608,7 +636,7 @@ mod tests {
 
     #[test]
     fn given_write_messages_router_should_write_with_append_mode() {
-        let mut router = StaticTableRouter::new(1, &test_config());
+        let router = StaticTableRouter::new(1, &test_config());
         let writer = RecordingWriter::default();
         let messages = vec![test_message(102, Payload::Text("valid".to_string()))];
 
@@ -632,7 +660,7 @@ mod tests {
 
     #[test]
     fn given_table_write_failure_when_routing_should_return_writer_error() {
-        let mut router = StaticTableRouter::new(1, &test_config());
+        let router = StaticTableRouter::new(1, &test_config());
         let writer = RecordingWriter {
             fail_table_write: true,
             ..RecordingWriter::default()
@@ -654,7 +682,7 @@ mod tests {
 
     #[test]
     fn given_dropped_table_when_routing_should_evict_cached_writer() {
-        let mut router = StaticTableRouter::new(1, &test_config());
+        let router = StaticTableRouter::new(1, &test_config());
         let writer = RecordingWriter::default();
         let message = |id| test_message(id, Payload::Text("payload".to_string()));
 

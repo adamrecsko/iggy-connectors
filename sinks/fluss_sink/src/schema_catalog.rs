@@ -73,7 +73,7 @@ pub(crate) enum Error {
 
 #[derive(Debug)]
 pub(crate) struct SchemaEntry {
-    pub(crate) schema: Arc<Schema>,
+    pub(crate) arrow_schema: Arc<Schema>,
     pub(crate) table_descriptor: TableDescriptor,
 }
 
@@ -115,7 +115,7 @@ impl SchemaCatalog {
         })?;
 
         let entry = Arc::new(SchemaEntry {
-            schema,
+            arrow_schema: schema,
             table_descriptor,
         });
         self.store(table, Arc::clone(&entry));
@@ -414,8 +414,8 @@ mod tests {
             .expect("Schema entry should be cached");
 
         assert_eq!(loaded_entry.table_descriptor, expected_table_descriptor);
-        assert_eq!(loaded_entry.schema.fields().len(), 1);
-        assert_eq!(loaded_entry.schema.field(0).name(), "id");
+        assert_eq!(loaded_entry.arrow_schema.fields().len(), 1);
+        assert_eq!(loaded_entry.arrow_schema.field(0).name(), "id");
         assert!(Arc::ptr_eq(&loaded_entry, &cached_entry));
     }
 
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].0, table);
         assert_eq!(created[0].1, entry.table_descriptor);
-        assert_eq!(entry.schema.fields().len(), 2);
+        assert_eq!(entry.arrow_schema.fields().len(), 2);
     }
 
     #[test]
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(cached.table_descriptor, winner_descriptor);
         assert_eq!(
             entry
-                .schema
+                .arrow_schema
                 .field_with_name("id")
                 .expect("id field should exist")
                 .data_type(),
@@ -564,7 +564,7 @@ mod tests {
         let entry = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
             .expect("Table should be created from the remaining fields");
         let names = entry
-            .schema
+            .arrow_schema
             .fields()
             .iter()
             .map(|field| field.name().as_str())
