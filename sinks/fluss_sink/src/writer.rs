@@ -435,15 +435,19 @@ impl FlussWriter {
         let writer = self.create_append_writer(table_path).await?;
         let (rows, mut row) = to_columnar_row(table_path, table_descriptor, batch)?;
         let mut pending = Vec::with_capacity(rows);
+        let mut enqueue_error = None;
         for i in 0..rows {
             row.set_row_id(i);
-            let future = writer
-                .append(&row)
-                .map_err(|source| WriterError::enqueue_row(table_path, i, source))?;
-            pending.push(future);
+            match writer.append(&row) {
+                Ok(future) => pending.push(future),
+                Err(source) => {
+                    enqueue_error = Some(WriterError::enqueue_row(table_path, i, source));
+                    break;
+                }
+            }
         }
         self.flush_appender(&writer, table_path).await?;
-        await_acknowledgements(table_path, pending).await
+        finish_rows(table_path, pending, enqueue_error).await
     }
 
     async fn upsert_or_delete_arrow_batch_as_rows(
@@ -460,20 +464,26 @@ impl FlussWriter {
         let writer = self.create_upsert_writer(table_path).await?;
         let (rows, mut row) = to_columnar_row(table_path, table_descriptor, batch)?;
         let mut pending = Vec::with_capacity(rows);
+        let mut enqueue_error = None;
         for i in 0..rows {
             row.set_row_id(i);
             let row_op = operations_column
                 .as_ref()
                 .map_or(RowOp::Upsert, |column| RowOp::from(column.value(i)));
-            let future = match row_op {
+            let enqueued = match row_op {
                 RowOp::Upsert => writer.upsert(&row),
                 RowOp::Delete => writer.delete(&row),
+            };
+            match enqueued {
+                Ok(future) => pending.push(future),
+                Err(source) => {
+                    enqueue_error = Some(WriterError::enqueue_row(table_path, i, source));
+                    break;
+                }
             }
-            .map_err(|source| WriterError::enqueue_row(table_path, i, source))?;
-            pending.push(future);
         }
         self.flush_upserter(&writer, table_path).await?;
-        await_acknowledgements(table_path, pending).await
+        finish_rows(table_path, pending, enqueue_error).await
     }
 
     async fn get_table(&self, table_path: &TablePath) -> Result<FlussTable<'_>, WriterError> {
@@ -680,6 +690,20 @@ async fn await_acknowledgements(
             .map_err(|source| WriterError::write_rejected(table_path, source))?;
     }
     Ok(rows)
+}
+
+/// Rows enqueued before a failed row still finish before the call fails, so that a retry
+/// starts from a settled table.
+async fn finish_rows(
+    table_path: &TablePath,
+    pending: Vec<WriteResultFuture>,
+    enqueue_error: Option<WriterError>,
+) -> Result<u64, WriterError> {
+    let acknowledged = await_acknowledgements(table_path, pending).await;
+    match enqueue_error {
+        Some(error) => Err(error),
+        None => acknowledged,
+    }
 }
 
 fn to_columnar_row(
