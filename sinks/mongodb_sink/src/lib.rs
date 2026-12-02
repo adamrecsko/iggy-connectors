@@ -174,9 +174,17 @@ impl MongoDbSink {
 
         info!("Connecting to MongoDB: {redacted}");
 
+        // The driver's parse error can quote the user name and password, for
+        // example when an unescaped `?` in the password moves them into the host.
         let mut options = ClientOptions::parse(self.config.connection_uri.expose_secret())
             .await
-            .map_err(|e| Error::InitError(format!("Failed to parse connection URI: {e}")))?;
+            .map_err(|_| {
+                Error::InitError(
+                    "Failed to parse connection URI. Check its format and that reserved \
+                     characters in the user name and password are percent-encoded"
+                        .to_string(),
+                )
+            })?;
 
         if let Some(pool_size) = self.config.max_pool_size {
             options.max_pool_size = Some(pool_size);
@@ -899,6 +907,28 @@ mod tests {
             sink.insertion_errors.load(Ordering::Relaxed),
             0,
             "New sink must start with zero error count"
+        );
+    }
+
+    // The driver splits the URI at the first `?`, so it reads `leakuser:leakpass`
+    // as a host and port and quotes both in its parse error.
+    #[tokio::test]
+    async fn given_password_with_unescaped_question_mark_when_opening_should_not_leak_credentials()
+    {
+        let mut config = given_default_config();
+        config.connection_uri =
+            SecretString::from("mongodb://leakuser:leakpass?word@localhost:27017");
+        let mut sink = MongoDbSink::new(1, config);
+
+        let error = sink
+            .open()
+            .await
+            .expect_err("a URI that does not parse should fail open()")
+            .to_string();
+
+        assert!(
+            !error.contains("leakuser") && !error.contains("leakpass"),
+            "the error must not quote the credentials: {error}"
         );
     }
 }

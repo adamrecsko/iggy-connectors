@@ -262,9 +262,14 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
                 return -1;
             };
 
-            let Ok(config) = serde_json::from_str(config_str) else {
-                error!("Failed to parse configuration for source connector with ID: {id}");
-                return -1;
+            let config = match serde_json::from_str::<C>(config_str) {
+                Ok(config) => config,
+                Err(error) => {
+                    error!(
+                        "Failed to parse configuration for source connector with ID: {id}. {error}"
+                    );
+                    return -1;
+                }
             };
 
             let state = if state_ptr.is_null() {
@@ -281,7 +286,13 @@ impl<T: Source + std::fmt::Debug + 'static> SourceContainer<T> {
             self.batch_policy = source.batch_policy();
             self.id = id;
             self.source = Some(Arc::new(source));
-            if result.is_ok() { 0 } else { 1 }
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    error!("Failed to open source connector with ID: {id}. {error}");
+                    1
+                }
+            }
         }
     }
 

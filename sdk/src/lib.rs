@@ -109,6 +109,8 @@ impl ConnectorState {
 #[async_trait]
 pub trait Source: Send + Sync {
     /// Invoked when the source is initialized, allowing it to perform any necessary setup.
+    /// The SDK logs a returned error with the connector ID, so the source does not need
+    /// to log it before returning it.
     async fn open(&mut self) -> Result<(), Error>;
 
     /// Controls whether repeated NACKs stop this source.
@@ -144,6 +146,8 @@ pub trait Source: Send + Sync {
 #[async_trait]
 pub trait Sink: Send + Sync {
     /// Invoked when the sink is initialized, allowing it to perform any necessary setup.
+    /// The SDK logs a returned error with the connector ID, so the sink does not need
+    /// to log it before returning it.
     async fn open(&mut self) -> Result<(), Error>;
 
     /// Invoked for each run of messages polled from the configured stream(s) and topic(s).

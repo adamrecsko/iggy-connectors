@@ -250,7 +250,13 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
             let result = runtime.block_on(sink.open());
             self.id = id;
             self.sink = Some(sink);
-            if result.is_ok() { 0 } else { 1 }
+            match result {
+                Ok(()) => 0,
+                Err(error) => {
+                    error!("Failed to open sink connector with ID: {id}. {error}");
+                    1
+                }
+            }
         }
     }
 

@@ -26,6 +26,7 @@ use lapin::{
     PublisherConfirm,
     options::{ConfirmSelectOptions, ExchangeDeclareOptions},
     types::{AMQPValue, ByteArray, FieldTable, ShortString},
+    uri::AMQPUri,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -466,12 +467,19 @@ impl RabbitMQSink {
     }
 
     async fn establish_connection(&self) -> Result<RabbitMqState, Error> {
-        let connection = Connection::connect(
-            self.amqp_url.expose_secret(),
-            ConnectionProperties::default(),
-        )
-        .await
-        .map_err(|e| Error::Connection(e.to_string()))?;
+        // The parser's error can quote the whole URL, password included. The
+        // parsed URI is a local only: its Debug and Display print the password.
+        let uri: AMQPUri = self.amqp_url.expose_secret().parse().map_err(|_| {
+            Error::InvalidConfigValue(
+                "amqp_url is not a valid AMQP URL. Check that it has the form \
+                 amqp://user:password@host:port/vhost and that reserved characters in the \
+                 user name and password are percent-encoded"
+                    .to_string(),
+            )
+        })?;
+        let connection = Connection::connect_uri(uri, ConnectionProperties::default())
+            .await
+            .map_err(|e| Error::Connection(e.to_string()))?;
         let channel = connection
             .create_channel()
             .await
@@ -916,5 +924,25 @@ mod tests {
         config.delivery_mode = Some("fancy".into());
         let sink = test_sink(config);
         assert_eq!(sink.delivery_mode, 2);
+    }
+
+    // Without `//` the URL cannot be a base, and the URI parser quotes the
+    // whole input, password included, in its error.
+    #[tokio::test]
+    async fn given_url_without_slashes_when_opening_should_not_leak_credentials() {
+        let mut config = test_config();
+        config.amqp_url = SecretString::from("amqp:leakuser:leakpass@localhost:5672");
+        let mut sink = test_sink(config);
+
+        let error = sink
+            .open()
+            .await
+            .expect_err("a URL that does not parse should fail open()")
+            .to_string();
+
+        assert!(
+            !error.contains("leakuser") && !error.contains("leakpass"),
+            "the error must not quote the credentials: {error}"
+        );
     }
 }

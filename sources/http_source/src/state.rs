@@ -97,7 +97,7 @@ impl EndpointRegistry {
     /// cannot be served: every revocation tombstone lives in the state, so
     /// continuing on the TOML alone would put an endpoint that was revoked for
     /// being compromised straight back on the wire. Failing here surfaces as
-    /// a refused `open()`, which `open` logs with the reason. `last_error` on
+    /// a refused `open()`, which the SDK logs with the reason. `last_error` on
     /// the control API says only that initialization failed, so the log is
     /// where an operator learns the tombstones are unreadable.
     pub fn restore(
@@ -132,9 +132,9 @@ impl EndpointRegistry {
             return Ok(EndpointRegistry { endpoints });
         };
 
-        // `open` logs this before returning it. It is not logged here as well,
-        // because `new` holds it until then and a second line would report the
-        // same refusal twice.
+        // The SDK logs this when `open` returns it. It is not logged here as
+        // well, because `new` holds it until then and a second line would
+        // report the same refusal twice.
         let persisted = decode_state_frame(&blob).map_err(|reason| {
             Error::InitError(format!(
                 "cannot decode the persisted registry for {CONNECTOR_NAME} connector ID: {connector_id}: {reason}. Refusing to serve {static_count} static endpoints without its revocation tombstones"
