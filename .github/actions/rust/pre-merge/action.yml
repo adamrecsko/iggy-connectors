@@ -20,7 +20,7 @@ description: Rust pre-merge testing and linting github iggy actions
 
 inputs:
   task:
-    description: "Task to run (check, check-msrv, fmt, clippy, sort, machete, doctest, verify-publish, build-aarch64-gnu, build-aarch64-musl, build-macos-aarch64, clippy-macos-aarch64, test-server, test-build, test)"
+    description: "Task to run (check, check-msrv, fmt, clippy, sort, machete, doctest, verify-publish, build-aarch64-gnu, build-aarch64-musl, build-macos-aarch64, clippy-macos-aarch64, test-server, test-build, test-cache, test)"
     required: true
   component:
     description: "Component name (for context)"
@@ -48,7 +48,7 @@ runs:
       uses: ./.github/actions/utils/setup-rust
       with:
         install-nextest: ${{ inputs.task == 'test-build' || inputs.task == 'test' }}
-        coverage: ${{ inputs.task == 'test-build' || inputs.task == 'test' }}
+        coverage: ${{ inputs.task == 'test-build' || inputs.task == 'test-cache' || inputs.task == 'test' }}
         # These tasks do not compile workspace crates and need no native
         # libraries. All compiling tasks keep the existing dependency setup.
         install-system-dependencies: ${{ inputs.task != 'fmt' && inputs.task != 'sort' && inputs.task != 'machete' }}
@@ -216,6 +216,13 @@ runs:
       with:
         path: ${{ steps.test-server.outputs.dir }}
         key: ${{ steps.test-server.outputs.key }}
+
+    - name: Warm coverage build cache
+      if: inputs.task == 'test-cache'
+      run: |
+        cargo build --locked --workspace
+        cargo test --locked --workspace --no-run
+      shell: bash
 
     - name: Build coverage artifacts
       if: inputs.task == 'test-build'

@@ -241,6 +241,17 @@ jobs:
       - name: Check typos
         uses: crate-ci/typos@v1.52.2
 
+  ci-scripts:
+    name: CI script tests
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+
+      - name: Test the coverage replay
+        run: python3 scripts/ci/test-coverage-replay.py
+
   summary:
     name: Common checks summary
     needs:
@@ -258,6 +269,7 @@ jobs:
         toml-format,
         binary-artifacts,
         typos,
+        ci-scripts,
       ]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-slim
@@ -387,6 +399,15 @@ jobs:
             echo "| ❌ Typos Check | failure | Spelling typos detected (run 'typos -w' to fix) |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| ⏭️ Typos Check | $TYPOS | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          CI_SCRIPTS="${{ needs.ci-scripts.result }}"
+          if [ "$CI_SCRIPTS" = "success" ]; then
+            echo "| ✅ CI Script Tests | success | CI scripts pass their tests |" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$CI_SCRIPTS" = "failure" ]; then
+            echo "| ❌ CI Script Tests | failure | CI script tests failed (see job log) |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| ⏭️ CI Script Tests | $CI_SCRIPTS | Check skipped |" >> "$GITHUB_STEP_SUMMARY"
           fi
 
           echo "" >> "$GITHUB_STEP_SUMMARY"

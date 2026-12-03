@@ -20,7 +20,7 @@ on:
   workflow_call:
     inputs:
       task:
-        description: "Artifact producer: test-server or test-build"
+        description: "Build task: test-server, test-build or test-cache"
         type: string
         required: true
       test-scope:

@@ -19,6 +19,11 @@
 # master SHAs for the PR builds to compare with. It also saves the build
 # cache and the test server that pre-merge restores. workflow_dispatch
 # forces a run (manual backfill).
+#
+# A squash merge usually commits the tree that the last Pre-merge run of the
+# pull request tested. On a push, the replay job uploads the coverage of that
+# run again when its bundles tested this tree (scripts/ci/coverage-replay.sh).
+# The Rust tests run only when it cannot replay them.
 
 name: Coverage baseline
 
@@ -52,17 +57,54 @@ jobs:
       timeout-minutes: 60
 
   rust-test-build:
-    name: Rust test artifacts
-    if: github.ref == 'refs/heads/master'
+    name: Rust test build
+    needs: replay
+    if: ${{ !cancelled() && github.ref == 'refs/heads/master' }}
     uses: ./.github/workflows/_build_ci_artifacts.yml
     with:
-      task: test-build
+      task: ${{ needs.replay.outputs.uploaded == 'true' && 'test-cache' || 'test-build' }}
       test-scope: workspace
       save-cache: true
 
+  replay:
+    name: Replay Rust coverage
+    if: github.event_name == 'push'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      uploaded: ${{ steps.upload.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Plan replay
+        id: plan
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/coverage-replay.sh plan "$RUNNER_TEMP/codecov-replay"
+        shell: bash
+
+      - name: Upload to Codecov
+        id: upload
+        if: steps.plan.outputs.files != ''
+        uses: ./.github/actions/utils/codecov-upload
+        with:
+          flag: rust
+          files: ${{ steps.plan.outputs.files }}
+          require-upload: "true"
+          token: ${{ secrets.CODECOV_TOKEN }}
+
   rust-coverage:
     name: Rust
-    needs: [test-server, rust-test-build]
+    needs: [test-server, rust-test-build, replay]
+    if: >-
+      !cancelled() && needs.test-server.result == 'success' &&
+      needs.rust-test-build.result == 'success' && needs.replay.outputs.uploaded != 'true'
     uses: ./.github/workflows/_rust_tests.yml
     with:
       timeout-minutes: 120
