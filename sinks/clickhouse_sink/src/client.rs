@@ -328,16 +328,20 @@ fn is_retryable_status(status: StatusCode) -> bool {
     ) || status.is_server_error()
 }
 
-/// Exponential backoff with full jitter.
+/// Exponential backoff with full jitter, before retry number `retry` (1-based).
 ///
-/// Cap grows as `base * 2^attempt`, clamped to 60 s. The actual sleep is
+/// Cap grows as `base * 2^(retry - 1)`, clamped to 60 s. The actual sleep is
 /// a uniform random value in `[0, cap]`, so concurrent instances spread
 /// their retries instead of thundering back together.
-pub(crate) fn jittered_backoff(base: Duration, attempt: u32) -> Duration {
-    const MAX: Duration = Duration::from_secs(60);
-    let cap = base.saturating_mul(2u32.saturating_pow(attempt)).min(MAX);
-    let cap_ms = cap.as_millis() as u64;
+pub(crate) fn jittered_backoff(base: Duration, retry: u32) -> Duration {
+    let cap_ms = backoff_cap(base, retry).as_millis() as u64;
     Duration::from_millis(rand::rng().random_range(0..=cap_ms))
+}
+
+fn backoff_cap(base: Duration, retry: u32) -> Duration {
+    const MAX: Duration = Duration::from_secs(60);
+    base.saturating_mul(2u32.saturating_pow(retry.saturating_sub(1)))
+        .min(MAX)
 }
 
 fn escape_single_quote(s: &str) -> String {
@@ -506,5 +510,37 @@ mod tests {
             client.insert_query,
             "INSERT INTO `my``db`.`ta``ble` FORMAT JSONEachRow"
         );
+    }
+
+    #[test]
+    fn given_first_retry_should_not_exceed_base_delay() {
+        let base = Duration::from_secs(1);
+        for _ in 0..1000 {
+            let delay = jittered_backoff(base, 1);
+            assert!(
+                delay <= base,
+                "first retry waited {delay:?}, past the {base:?} retry_delay"
+            );
+        }
+    }
+
+    #[test]
+    fn given_successive_retries_should_double_the_cap() {
+        let base = Duration::from_secs(1);
+        for (retry, expected_secs) in [
+            (1, 1),
+            (2, 2),
+            (3, 4),
+            (6, 32),
+            (7, 60),
+            (8, 60),
+            (u32::MAX, 60),
+        ] {
+            assert_eq!(
+                backoff_cap(base, retry),
+                Duration::from_secs(expected_secs),
+                "retry {retry}"
+            );
+        }
     }
 }
