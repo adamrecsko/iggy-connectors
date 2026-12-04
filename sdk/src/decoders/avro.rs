@@ -161,6 +161,10 @@ impl AvroStreamDecoder {
             Error::CannotDecode(Schema::Avro)
         })?;
 
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "serde_json writes each key of an object once"
+        )]
         let json_value = simd_json::to_owned_value(&mut json_bytes).map_err(|e| {
             error!("Failed to parse JSON into simd_json: {}", e);
             Error::CannotDecode(Schema::Avro)

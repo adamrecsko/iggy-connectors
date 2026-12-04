@@ -1733,7 +1733,7 @@ mod tests {
             timestamp: 1_788_523_200_000_000,
             origin_timestamp: 1_700_000_000_000_000,
             headers: None,
-            payload: Payload::Json(simd_json::to_owned_value(&mut bytes).unwrap()),
+            payload: Payload::Json(iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap()),
         }
     }
 
@@ -1974,6 +1974,26 @@ mod tests {
 
         assert!(matches!(error, RowError::Invalid(_)), "{error:?}");
         assert_eq!(buffer.row_count(), 0);
+    }
+
+    #[test]
+    fn given_a_timestamp_key_repeated_in_the_same_case_when_appending_should_use_its_last_value() {
+        let mut mapping = mapping();
+        mapping.timestamp_source = TimestampSource::Payload;
+        mapping.timestamp_field = Some("ts".to_owned());
+        mapping.timestamp_unit = TimestampUnit::Micros;
+        let mut buffer = buffer();
+
+        mapping
+            .append_row(
+                &mut buffer,
+                &json_message(r#"{"ts":1700000000000000,"ts":1788523200000000,"price":1.5}"#),
+                context(),
+            )
+            .unwrap();
+
+        let line = rendered(&buffer);
+        assert!(line.contains("1788523200000000000"), "{line}");
     }
 
     #[test]
@@ -2391,7 +2411,8 @@ mod tests {
             buffer.as_bytes().to_vec()
         };
         let flat = |text: &str| {
-            let value = simd_json::to_owned_value(&mut text.as_bytes().to_vec()).unwrap();
+            let value =
+                iggy_connector_sdk::json::to_owned_value(&mut text.as_bytes().to_vec()).unwrap();
             let (array, _) = parse_array(value.as_array().unwrap(), Vec::new()).unwrap();
             encode(&|buffer| {
                 buffer.column_arr("m", &array).unwrap();
@@ -3615,9 +3636,9 @@ mod tests {
     #[test]
     fn given_nested_arrays_when_measuring_depth_should_count_levels() {
         let mut flat = br#"[1.0, 2.0]"#.to_vec();
-        let flat: OwnedValue = simd_json::to_owned_value(&mut flat).unwrap();
+        let flat: OwnedValue = iggy_connector_sdk::json::to_owned_value(&mut flat).unwrap();
         let mut nested = br#"[[1.0], [2.0]]"#.to_vec();
-        let nested: OwnedValue = simd_json::to_owned_value(&mut nested).unwrap();
+        let nested: OwnedValue = iggy_connector_sdk::json::to_owned_value(&mut nested).unwrap();
 
         assert_eq!(array_depth(flat.as_array().unwrap()), 1);
         assert_eq!(array_depth(nested.as_array().unwrap()), 2);

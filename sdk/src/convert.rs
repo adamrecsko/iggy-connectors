@@ -420,8 +420,34 @@ mod tests {
     }
 
     #[test]
+    fn apply_field_mappings_should_keep_the_last_input_value_when_a_repeated_key_and_another_key_map_to_one_field()
+     {
+        let mappings = HashMap::from([
+            ("a".to_string(), "x".to_string()),
+            ("b".to_string(), "x".to_string()),
+        ]);
+        let mut bytes = br#"{"a":1,"b":2,"a":3}"#.to_vec();
+        let payload = Payload::Json(crate::json::to_owned_value(&mut bytes).unwrap());
+
+        let result =
+            apply_field_mappings(payload, |key| mappings.get(&key).cloned().unwrap_or(key));
+
+        if let Payload::Json(OwnedValue::Object(map)) = result {
+            assert_eq!(map.len(), 1);
+            assert_eq!(map.get("x").unwrap(), &OwnedValue::from(3));
+        } else {
+            panic!("Expected JSON object");
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a plugin that parses with simd-json directly can still hand over a repeated key"
+    )]
     fn apply_field_mappings_should_collapse_a_pre_existing_duplicate_key_to_its_last_value() {
-        // Raw bytes, not `json!` (which dedupes at macro-build time), so the real parser's duplicate-key handling is exercised.
+        // simd-json's own parser keeps both copies, so the input repeats a key on purpose. `json!`
+        // would dedupe at macro-build time.
         let mut bytes = br#"{"a":1,"a":2,"b":3}"#.to_vec();
         let value: OwnedValue = simd_json::to_owned_value(&mut bytes).unwrap();
         if let OwnedValue::Object(map) = &value {
@@ -456,7 +482,7 @@ mod tests {
         }
         json.push_str(r#""field_39":39}"#);
         let mut bytes = json.into_bytes();
-        let value: OwnedValue = simd_json::to_owned_value(&mut bytes).unwrap();
+        let value: OwnedValue = crate::json::to_owned_value(&mut bytes).unwrap();
         if let OwnedValue::Object(map) = &value {
             assert!(map.is_map(), "expected the hashbrown backend above 32 keys");
         } else {

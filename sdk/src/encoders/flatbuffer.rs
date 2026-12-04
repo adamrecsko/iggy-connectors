@@ -125,13 +125,12 @@ impl FlatBufferStreamEncoder {
     }
 
     fn encode_text_to_flatbuffer(&self, text: String) -> Result<Vec<u8>, Error> {
-        let mut builder = FlatBufferBuilder::with_capacity(self.config.table_size_hint);
-
         let mut json_bytes = text.clone().into_bytes();
-        if let Ok(json_value) = simd_json::to_owned_value(&mut json_bytes) {
+        if let Ok(json_value) = crate::json::to_owned_value(&mut json_bytes) {
             return self.encode_json_to_flatbuffer(json_value);
         }
 
+        let mut builder = FlatBufferBuilder::with_capacity(self.config.table_size_hint);
         let string_offset = builder.create_string(&text);
         builder.finish_minimal(string_offset);
 
@@ -177,10 +176,7 @@ impl FlatBufferStreamEncoder {
             }
 
             (Payload::Text(text), Schema::Json) => {
-                let mut text_bytes = text.into_bytes();
-                let json_value = simd_json::to_owned_value(&mut text_bytes)
-                    .map_err(|_| Error::InvalidJsonPayload)?;
-                Ok(Payload::Json(json_value))
+                Payload::try_from_schema(Schema::Json, text.into_bytes())
             }
             (Payload::Text(text), Schema::Raw) => Ok(Payload::Raw(text.into_bytes())),
 
@@ -188,11 +184,7 @@ impl FlatBufferStreamEncoder {
                 let text = String::from_utf8(data).map_err(|_| Error::InvalidTextPayload)?;
                 Ok(Payload::Text(text))
             }
-            (Payload::Raw(mut data), Schema::Json) => {
-                let json_value =
-                    simd_json::to_owned_value(&mut data).map_err(|_| Error::InvalidJsonPayload)?;
-                Ok(Payload::Json(json_value))
-            }
+            (Payload::Raw(data), Schema::Json) => Payload::try_from_schema(Schema::Json, data),
 
             (payload, _) => Ok(payload),
         }

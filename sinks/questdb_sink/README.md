@@ -79,7 +79,8 @@ verbose_logging = false
 
 Field names in the column lists and in `timestamp_field` match without regard
 to case, as in QuestDB. A record with two fields that match `timestamp_field`
-is rejected.
+in different case, such as `ts` and `TS`, is rejected. A key that repeats with
+the same case keeps its last value, as every repeated JSON key does.
 
 Credentials, TLS, store-and-forward, reconnect and multi-host failover are set
 in the connect string. See the

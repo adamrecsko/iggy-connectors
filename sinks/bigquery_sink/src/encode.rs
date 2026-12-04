@@ -51,6 +51,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use bigdecimal::{BigDecimal, Zero};
 use iggy_connector_sdk::{ConsumedMessage, HeaderName, MessagesMetadata, Payload, TopicMetadata};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
+use simd_json::owned::Object;
 use simd_json::{OwnedValue, StaticNode};
 
 use crate::schema::{BqType, Column, MetaColumn, Mode, RawKind, TableLayout, UTC};
@@ -305,7 +306,7 @@ fn encode_mapped(
                     ctx.max_request_bytes
                 ));
             }
-            Ok(row)
+            Ok(OwnedValue::Object(row))
         }) {
             Ok(row) => {
                 rows.push(row);
@@ -344,14 +345,11 @@ fn encode_mapped(
 }
 
 fn estimated_mapped_row_size(
-    row: &OwnedValue,
+    object: &Object,
     layout: &TableLayout,
     ctx: &RunContext<'_>,
     message: &ConsumedMessage,
 ) -> usize {
-    let OwnedValue::Object(object) = row else {
-        return 0;
-    };
     let payload = layout.columns.iter().fold(0usize, |size, column| {
         object.get(column.name.as_str()).map_or(size, |value| {
             size.saturating_add(estimated_json_size(value))
@@ -414,12 +412,12 @@ fn default_signature(row: &OwnedValue, layout: &TableLayout) -> Vec<usize> {
 
 /// Take the JSON object out of a payload. Text and proto text must parse as
 /// a JSON object.
-fn json_object(payload: Payload) -> Result<OwnedValue, String> {
+fn json_object(payload: Payload) -> Result<Box<Object>, String> {
     let value = match payload {
         Payload::Json(value) => value,
         Payload::Text(text) | Payload::Proto(text) => {
             let mut bytes = text.into_bytes();
-            simd_json::to_owned_value(&mut bytes)
+            iggy_connector_sdk::json::to_owned_value(&mut bytes)
                 .map_err(|e| format!("payload text is not valid JSON: {e}"))?
         }
         other => {
@@ -430,7 +428,7 @@ fn json_object(payload: Payload) -> Result<OwnedValue, String> {
         }
     };
     match value {
-        OwnedValue::Object(_) => Ok(value),
+        OwnedValue::Object(object) => Ok(object),
         _ => Err("payload is not a JSON object".to_owned()),
     }
 }
@@ -442,10 +440,7 @@ fn json_object(payload: Payload) -> Result<OwnedValue, String> {
 /// - JSON column values become their JSON text,
 /// - BYTES column values remain base64 until they are decoded directly into
 ///   Arrow binary buffers.
-fn normalize_row(row: &mut OwnedValue, layout: &TableLayout) -> Result<(), String> {
-    let OwnedValue::Object(object) = row else {
-        return Err("payload is not a JSON object".to_owned());
-    };
+fn normalize_row(object: &mut Object, layout: &TableLayout) -> Result<(), String> {
     for column in &layout.columns {
         let absent_or_null = matches!(
             object.get(column.name.as_str()),
@@ -1116,8 +1111,7 @@ fn raw_text(payload: Payload, kind: RawKind) -> Result<String, String> {
     };
     if kind == RawKind::Json {
         let mut bytes = text.as_bytes().to_vec();
-        simd_json::to_borrowed_value(&mut bytes)
-            .map_err(|e| format!("payload is not valid JSON: {e}"))?;
+        simd_json::to_tape(&mut bytes).map_err(|e| format!("payload is not valid JSON: {e}"))?;
     }
     Ok(text)
 }
@@ -1479,7 +1473,7 @@ mod tests {
         let mut bytes = text.as_bytes().to_vec();
         message(
             offset,
-            Payload::Json(simd_json::to_owned_value(&mut bytes).unwrap()),
+            Payload::Json(iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap()),
         )
     }
 
@@ -1601,7 +1595,7 @@ mod tests {
                     format!(r#"{{"user_id":{index}}}"#)
                 };
                 let mut bytes = text.into_bytes();
-                simd_json::to_owned_value(&mut bytes).unwrap()
+                iggy_connector_sdk::json::to_owned_value(&mut bytes).unwrap()
             })
             .collect();
         let mut rejected = Vec::new();
