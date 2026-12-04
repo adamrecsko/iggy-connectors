@@ -16,6 +16,10 @@
 // under the License.
 
 mod fixtures;
+mod pgoutput;
+mod pgoutput_bench;
+mod pipeline;
+mod polling;
 mod postgres_source;
 mod postgres_source_cdc;
 

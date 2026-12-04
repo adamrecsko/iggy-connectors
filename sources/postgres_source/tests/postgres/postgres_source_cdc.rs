@@ -31,7 +31,8 @@ use iggy_connector_testing::create_test_messages;
 use integration::harness::seeds;
 use integration::iggy_harness;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
+use std::path::Path;
 use std::time::Duration;
 use tokio::time::sleep;
 
@@ -280,6 +281,27 @@ async fn cdc_source_captures_insert_update_delete(
     pool.close().await;
 }
 
+async fn wait_for_idle_binding(path: &Path) -> std::time::SystemTime {
+    type IdleCheckpoint = (
+        IgnoredAny,
+        IgnoredAny,
+        u64,
+        Vec<IgnoredAny>,
+        IgnoredAny,
+        IgnoredAny,
+    );
+    for _ in 0..POLL_ATTEMPTS {
+        if let Ok(bytes) = tokio::fs::read(path).await
+            && let Ok((_, _, 0, pending, _, _)) = rmp_serde::from_slice::<IdleCheckpoint>(&bytes)
+            && pending.is_empty()
+        {
+            return tokio::fs::metadata(path).await.unwrap().modified().unwrap();
+        }
+        sleep(Duration::from_millis(POLL_INTERVAL_MS)).await;
+    }
+    panic!("Idle CDC source did not persist its slot binding");
+}
+
 #[iggy_harness(
     cluster_nodes = 1,
     server(connectors_runtime(config_path = "tests/postgres/source.toml")),
@@ -303,6 +325,7 @@ async fn idle_cdc_source_advances_slot_to_current_wal(
         .http_url();
     wait_for_source_status(&Client::new(), &api_url, ConnectorStatus::Running).await;
 
+    let bound_at = wait_for_idle_binding(&state_path).await;
     sqlx::query("CHECKPOINT")
         .execute(&pool)
         .await
@@ -322,9 +345,14 @@ async fn idle_cdc_source_advances_slot_to_current_wal(
         .await
         .expect("Failed to read replication slot position");
         if reached {
-            assert!(
-                !state_path.exists(),
-                "Idle CDC polling should not rewrite an unchanged checkpoint"
+            assert_eq!(
+                tokio::fs::metadata(&state_path)
+                    .await
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                bound_at,
+                "Idle CDC polling must preserve the initial binding without rewriting it"
             );
             pool.close().await;
             return;
@@ -658,7 +686,7 @@ async fn drop_replication_slot_retrying(pool: &sqlx::PgPool, slot: &str) {
 //    behind created with the pgoutput plugin. setup_cdc must refuse to
 //    silently reuse a mismatched slot (which used to fail forever on
 //    every poll instead) - it should fail loudly at startup, and recover
-//    cleanly once the operator drops the bad slot and restarts.
+//    once the operator restores a matching slot and restarts.
 // 2. Invalid plugin_config fields (capture_operations, payload_format).
 //    open() must reject each at restart instead of leaving a Running
 //    connector that silently drops every change or emits wrong data - the
@@ -690,6 +718,12 @@ async fn cdc_source_recovers_from_slot_mismatch_and_restart(
     let http = Client::new();
     wait_for_source_status(&http, &api_url, ConnectorStatus::Running).await;
 
+    let state_path = harness
+        .connectors_runtime()
+        .unwrap()
+        .state_path()
+        .join("source_postgres.state");
+    wait_for_idle_binding(&state_path).await;
     drop_replication_slot_retrying(&pool, DEFAULT_SLOT).await;
     sqlx::query("SELECT pg_create_logical_replication_slot($1, 'pgoutput')")
         .bind(DEFAULT_SLOT)
@@ -712,12 +746,24 @@ async fn cdc_source_recovers_from_slot_mismatch_and_restart(
         restart_resp.status()
     );
 
-    // Operator fix: drop the bad slot, restart so the connector recreates it.
     sqlx::query("SELECT pg_drop_replication_slot($1)")
         .bind(DEFAULT_SLOT)
         .execute(&pool)
         .await
         .expect("Failed to drop the bad slot");
+
+    restart_source_expect(
+        &http,
+        &api_url,
+        false,
+        "Saved CDC state requires an existing slot",
+    )
+    .await;
+    sqlx::query("SELECT pg_create_logical_replication_slot($1, 'test_decoding')")
+        .bind(DEFAULT_SLOT)
+        .execute(&pool)
+        .await
+        .expect("restore the matching slot before resuming the idle test source");
 
     let restart_resp = http
         .post(format!("{api_url}/sources/{SOURCE_KEY}/restart"))

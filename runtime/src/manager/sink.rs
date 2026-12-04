@@ -211,6 +211,7 @@ impl SinkManager {
         if let Err(error) = sink::init_sink(
             &container,
             &config.plugin_config.clone().unwrap_or_default(),
+            config.delivery.guarantee,
             plugin_id,
         ) {
             sink::release_sink_client(client, plugin_id).await;

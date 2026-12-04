@@ -145,6 +145,7 @@ pub async fn init(
         let init_error = init_sink(
             &connector.container,
             &config.plugin_config.clone().unwrap_or_default(),
+            config.delivery.guarantee,
             plugin_id,
         )
         .err()
@@ -828,10 +829,17 @@ fn get_plugin_version(container: &Container<SinkApi>) -> String {
 pub(crate) fn init_sink(
     container: &Container<SinkApi>,
     plugin_config: &serde_json::Value,
+    guarantee: DeliveryGuarantee,
     id: u32,
 ) -> Result<(), RuntimeError> {
     let plugin_config = serde_json::to_string(plugin_config).expect("Invalid sink plugin config.");
-    let result = (container.iggy_sink_open)(
+    let open = match guarantee {
+        DeliveryGuarantee::AtLeastOnce => container
+            .iggy_sink_open_at_least_once
+            .unwrap_or(container.iggy_sink_open),
+        DeliveryGuarantee::AtMostOnce => container.iggy_sink_open,
+    };
+    let result = open(
         id,
         plugin_config.as_ptr(),
         plugin_config.len(),

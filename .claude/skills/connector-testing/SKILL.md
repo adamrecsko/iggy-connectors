@@ -185,7 +185,7 @@ Cover pure per-message logic:
 - Config defaults + optional fields + invalid values → fallback.
 - Payload conversion for each `Payload` variant the sink claims to handle.
 - Header encoding (especially base64 for binary headers).
-- Query/document building (e.g., `postgres_sink::build_batch_insert_query`).
+- Query/document building (e.g., `postgres_sink::envelope::EnvelopeWriter::new`).
 - Transient vs permanent error classification (e.g., `postgres_sink::is_transient_error`).
 
 ### Transform tests

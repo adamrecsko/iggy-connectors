@@ -35,26 +35,25 @@ ignored = ["dashmap", "futures"]
 [lib]
 crate-type = ["cdylib", "lib"]
 
-[features]
-# Placeholder feature for future CDC using Supabase's ETL framework
-cdc_pg_replicate = []
-
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
+hex = { workspace = true }
 humantime = { workspace = true }
 iggy_common = { workspace = true }
 iggy_connector_sdk = { workspace = true }
+pges-replication = { workspace = true }
+pgvector = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sqlx = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
 ctor = { workspace = true }

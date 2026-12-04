@@ -6028,12 +6028,15 @@ dependencies = [
  "dashmap",
  "dtor 1.0.7",
  "futures",
+ "hex",
  "humantime",
  "iggy",
  "iggy_common",
  "iggy_connector_sdk",
  "iggy_connector_testing",
  "integration",
+ "pges-replication",
+ "pgvector",
  "reqwest 0.13.5",
  "rmp-serde",
  "secrecy",
@@ -8397,6 +8400,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "pges-core"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e4ab154be41b50b444123aea8614381391eeb45bc0dc4f9d4c0e35ee52e422e"
+dependencies = [
+ "prost",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "pges-replication"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb2e7563dbbdc43a8e98b981b501203af3bd80724516fd8a41e5ef45795e2221"
+dependencies = [
+ "bytes",
+ "fallible-iterator",
+ "percent-encoding",
+ "pges-core",
+ "postgres-protocol",
+ "strum 0.27.2",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "pgvector"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3673cba5b9a124916096a423b806a9f29620972c6c97b08db5f2053e9428b481"
+dependencies = [
+ "half",
+ "sqlx",
+]
+
+[[package]]
 name = "pgwire"
 version = "0.42.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10446,6 +10488,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12206,6 +12254,7 @@ dependencies = [
  "js-sys",
  "rand 0.10.4",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
  "zerocopy",
 ]

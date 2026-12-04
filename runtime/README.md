@@ -141,11 +141,7 @@ At least once, the runtime behaves as follows:
 - A shutdown flushes once and stores what the flush proved. What it did not
   prove is delivered again at the next start.
 
-The guarantee needs a plugin that supports it, and a sink configured for it
-with a plugin that does not refuses to start. Of the bundled sinks, `http`
-and `iceberg` support it. It covers only messages the server still holds: use topic
-`durability = "persisted"` and a retention longer than the longest expected
-sink outage.
+The runtime requires the sink plugin to support at-least-once delivery. The HTTP and Iceberg sinks support it. The PostgreSQL sink supports it with `write_mode` set to `ignore`, `upsert`, or `cdc`. CDC requires this guarantee. Use a persisted topic with retention longer than the longest expected sink outage so the server can redeliver the messages.
 
 An older runtime ignores the `[delivery]` table, so after a rollback the server
 stores the offset of each sink poll when it answers it again, and the sink

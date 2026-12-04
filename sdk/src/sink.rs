@@ -227,6 +227,24 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
         F: FnOnce(u32, C) -> T,
         C: DeserializeOwned,
     {
+        unsafe { self.open_for_delivery(id, config_ptr, config_len, log_callback, false, factory) }
+    }
+
+    /// # Safety
+    /// The configuration pointer must remain valid for the call as required by `open`.
+    pub unsafe fn open_for_delivery<F, C>(
+        &mut self,
+        id: u32,
+        config_ptr: *const u8,
+        config_len: usize,
+        log_callback: LogCallback,
+        at_least_once: bool,
+        factory: F,
+    ) -> i32
+    where
+        F: FnOnce(u32, C) -> T,
+        C: DeserializeOwned,
+    {
         unsafe {
             init_plugin_logging(log_callback);
             let slice = std::slice::from_raw_parts(config_ptr, config_len);
@@ -246,6 +264,12 @@ impl<T: Sink + std::fmt::Debug> SinkContainer<T> {
             };
 
             let mut sink = factory(id, config);
+            if sink.requires_at_least_once() && !at_least_once {
+                error!(
+                    "Sink connector with ID: {id} requires at_least_once delivery from the runtime"
+                );
+                return SinkCallStatus::PermanentFailure.code();
+            }
             let runtime = get_runtime();
             let result = runtime.block_on(sink.open());
             self.id = id;
@@ -436,6 +460,28 @@ macro_rules! sink_connector {
             config_len: usize,
             log_callback: LogCallback,
         ) -> i32 {
+            unsafe { open_instance(id, config_ptr, config_len, log_callback, false) }
+        }
+
+        #[cfg(not(test))]
+        #[unsafe(no_mangle)]
+        unsafe extern "C" fn iggy_sink_open_at_least_once(
+            id: u32,
+            config_ptr: *const u8,
+            config_len: usize,
+            log_callback: LogCallback,
+        ) -> i32 {
+            unsafe { open_instance(id, config_ptr, config_len, log_callback, true) }
+        }
+
+        #[cfg(not(test))]
+        unsafe fn open_instance(
+            id: u32,
+            config_ptr: *const u8,
+            config_len: usize,
+            log_callback: LogCallback,
+            at_least_once: bool,
+        ) -> i32 {
             if INSTANCES.contains_key(&id) {
                 // Duplicate id: caller did not close before reopening. Without
                 // this guard the existing entry would be silently overwritten,
@@ -444,7 +490,7 @@ macro_rules! sink_connector {
             }
 
             let mut container = SinkContainer::new(id);
-            let result = container.open(id, config_ptr, config_len, log_callback, <$type>::new);
+            let result = unsafe { container.open_for_delivery(id, config_ptr, config_len, log_callback, at_least_once, <$type>::new) };
             if result != 0 {
                 // Rolled back rather than registered, for the reason the
                 // source macro gives: a failed open is still stored on the

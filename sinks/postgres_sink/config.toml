@@ -33,6 +33,7 @@ consumer_group = "postgres_sink"
 [plugin_config]
 connection_string = "postgresql://user:pass@localhost:5432/database"
 target_table = "iggy_messages"
+write_mode = "insert"
 batch_size = 100
 max_connections = 10
 auto_create_table = true

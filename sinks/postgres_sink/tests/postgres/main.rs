@@ -16,7 +16,9 @@
 // under the License.
 
 mod fixtures;
+mod identity_json;
 mod postgres_sink;
+mod relational;
 mod restart;
 
 integration::install_log_capture!();

@@ -34,6 +34,7 @@ connection_string = "postgresql://iggy:iggy@localhost:5432/iggy"
 mode = "polling"
 tables = ["users", "orders"]
 poll_interval = "1s"
+backlog_poll_interval = "0s"
 batch_size = 1000
 tracking_column = "id"
 initial_offset = "0"

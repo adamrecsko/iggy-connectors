@@ -51,6 +51,7 @@ connection_string = "postgresql://iggy:iggy@localhost:5432/iggy"
 mode = "polling"
 tables = ["users", "orders"]
 poll_interval = "1s"
+backlog_poll_interval = "0s"
 batch_size = 1000
 tracking_column = "id"
 initial_offset = "0"
@@ -83,22 +84,26 @@ cdc_backend = "builtin"
 | `connection_string` | string | required | PostgreSQL connection string |
 | `mode` | string | required | `polling` or `cdc` |
 | `tables` | array | required | Polling tables; empty polls none. Empty captures all tables in CDC |
-| `poll_interval` | string | `10s` | Delay before each cycle; invalid values fall back to `10s` |
-| `batch_size` | u32 | `1000` | Limit per table in polling mode; CDC limits are checked at transaction boundaries |
+| `poll_interval` | string | `10s` | Delay before the first poll, after partial batches, and after delivery errors. Invalid values use the default. |
+| `backlog_poll_interval` | string | `poll_interval` | Delay after a full acknowledged batch when the source can advance. Set to `0s` to drain a backlog at database and broker speed. |
+| `batch_size` | u32 | `1000` | Polling limit per table. CDC requires at least 1 and checks the limit at transaction boundaries |
 | `tracking_column` | string | `id` | Unique, non-null column for incremental updates |
 | `initial_offset` | string | none | Exclusive starting value when a saved table offset is absent |
 | `max_connections` | u32 | `10` | Max database connections |
-| `snake_case_columns` | bool | `false` | Convert column names to snake_case |
+| `snake_case_columns` | bool | `false` | Polling only. CDC preserves published column names |
 | `include_metadata` | bool | `true` | Polling layout; false currently adds `data.data` while retaining the envelope |
 | `payload_column` | string | none | Column to extract as payload |
-| `payload_format` | string | `json` | Selected-column format; see the schema pairings below |
+| `payload_format` | string | `json` | Use `row` for a whole polling row or select a payload column and its format below |
 | `delete_after_read` | bool | `false` | Delete selected rows after Ack |
 | `processed_column` | string | none | Boolean column to filter on FALSE and mark after Ack |
 | `primary_key_column` | string | tracking_column | Unique, non-null key for delete/mark operations |
 | `custom_query` | string | none | Custom SQL with parameter substitution |
 | `replication_slot` | string | `iggy_slot` | Replication slot name (only used when `mode = "cdc"`) |
 | `capture_operations` | array | `["INSERT","UPDATE","DELETE"]` | CDC operations to capture |
-| `cdc_backend` | string | `builtin` | Only `builtin` is implemented |
+| `cdc_backend` | string | `builtin` | Output plugin, either `builtin` for test_decoding or `pgoutput` for a native publication |
+| `publication` | string | none | Existing PostgreSQL publication name, required with pgoutput |
+| `json_as_raw` | bool | `false` | Pass encoded JSON bytes through raw streams. Polling requires a selected JSON payload column |
+| `create_replication_slot` | bool | `true` | Create the logical slot if missing. Set to false for an operator-managed slot |
 | `verbose_logging` | bool | `false` | Log at info level instead of debug |
 | `max_retries` | u32 | `3` | Total attempts for transient errors, including the first; zero still makes one attempt |
 | `retry_delay` | string | `1s` | Base delay between retries (e.g., `500ms`, `2s`) |
@@ -126,7 +131,7 @@ state before restarting.
 
 ### JSON Mode (Default)
 
-When `payload_column` is not set, polling wraps each row in a `DatabaseRecord` JSON structure:
+With the default payload format and no `payload_column`, polling wraps each row in a `DatabaseRecord` JSON structure.
 
 ```json
 {
@@ -142,10 +147,13 @@ When `payload_column` is not set, polling wraps each row in a `DatabaseRecord` J
 }
 ```
 
-The stream config should use `schema = "json"`. With `include_metadata = false`,
-the envelope currently remains and the row moves to `data.data`. The timestamp
-is generated during polling. The runtime does not transfer the plugin's timestamp
-fields into broker message metadata.
+Use `schema = "json"` for whole-row output. With the default envelope, `include_metadata = false` nests the fields under `data.data`. The timestamp in the envelope records the polling time.
+
+### Whole-row JSON and pgvector
+
+Use `payload_format = "row"` and `schema = "json"` to send a JSON object with the table's column names at the top level. Omit `payload_column` in this mode. This shape can feed a PostgreSQL sink that maps message fields to destination columns.
+
+Whole-row polling encodes pgvector `vector` and `halfvec` values as JSON arrays of coordinates. A `sparsevec` becomes a PostgreSQL input string such as `{2:4,8:-1}/8`, with one-based indices and the dimension after the slash. The PostgreSQL sink can insert this value into a sparse vector column. SQL NULL becomes JSON null. Install pgvector in the database that owns the vector columns.
 
 ### Payload Column Extraction
 
@@ -158,12 +166,9 @@ In polling mode, an existing `payload_column` bypasses the envelope. The `payloa
 | `json_direct` / `jsonb` / `jsonb_direct` | `JSON`, `JSONB` | `json` | The JSON value serialized to bytes |
 | `json` (default) | `BYTEA` | `json` | Bytes must already contain valid JSON |
 
-Null BYTEA and TEXT payloads become empty bytes. Iggy rejects empty payloads,
-so the entire batch receives Nack and five consecutive failures stop polling.
-Use non-null, non-empty BYTEA/text payloads. Null JSON/JSONB becomes JSON
-`null` and can be delivered. Missing selected columns fall back to the envelope while retaining the
-selected format's schema. Type mismatches reject the poll. Without a selected
-column, every payload-format option emits whole-row JSON.
+Null BYTEA and TEXT payloads become empty bytes. Iggy rejects empty payloads, so the batch receives Nack. Use non-null, non-empty values for byte and text extraction. SQL NULL in a JSON column becomes the JSON literal `null`. JSON extraction preserves the database's JSON number precision.
+
+The generated query selects the payload, tracking value and any key or row version needed for cleanup. The reader needs access to those columns. At startup, the connector checks the payload column and its type for every configured table. For a custom query, missing or incompatible columns reject the batch before checkpointing.
 
 ## Payload Format Examples
 
@@ -341,11 +346,7 @@ is retried before polling more rows and restored from the checkpoint after a
 restart. Three consecutive cleanup failures stop the source. Cleanup across
 tables is not atomic.
 
-With the generated polling query, a row whose tracking value moves past the
-batch boundary between poll and acknowledgement is left unchanged and returns
-in a later poll. Custom queries do not apply this boundary. Cleanup also matches
-the row version captured by the poll, so replay cannot delete or mark a
-replacement row that reused the same key.
+Cleanup matches the key and the PostgreSQL row version captured by the poll. If another transaction updates a row or replaces it under the same key before acknowledgement, cleanup leaves that newer version in the table.
 
 ## Supported Column Types
 
@@ -355,7 +356,7 @@ The connector handles these PostgreSQL types in JSON mode:
 | --------------- | ----------- |
 | `BOOL` | boolean |
 | `INT2`, `INT4`, `INT8` | number |
-| `FLOAT4`, `FLOAT8` | number |
+| `FLOAT4`, `FLOAT8` | Finite numbers, or the strings `NaN`, `Infinity` and `-Infinity`. Array elements use the same representation. |
 | `NUMERIC` | exact decimal string; non-finite values become `"NaN"`, `"Infinity"`, or `"-Infinity"` |
 | `VARCHAR`, `TEXT`, `BPCHAR` (`CHAR(n)`), `NAME` | string |
 | `TIMESTAMP` | string without a timezone, such as `2024-01-15 10:30:00` |
@@ -363,7 +364,7 @@ The connector handles these PostgreSQL types in JSON mode:
 | `DATE`, `TIME`, `TIMETZ`, `INTERVAL` | formatted string |
 | `UUID` | string |
 | `JSON`, `JSONB` | original JSON value, including scalars, arrays and null |
-| `BYTEA` | base64 string |
+| `BYTEA` | PostgreSQL hex in `row` format, base64 in the polling envelope |
 | Supported arrays | JSON array, preserving null elements |
 | Other | UTF-8 driver bytes if valid, otherwise base64; not a general semantic conversion |
 
@@ -374,66 +375,74 @@ JSON/JSONB, date/time/timestamp and interval arrays.
 
 ## CDC Mode
 
-CDC requires PostgreSQL 11 or newer and logical replication setup:
+Use PostgreSQL 11 or later. Set `wal_level = logical` and restart PostgreSQL before creating the logical replication slot. Give each source a dedicated logical slot in its database.
 
-1. Set `wal_level = logical` in `postgresql.conf`
-2. Restart PostgreSQL
-3. Allow the login to use logical-decoding SQL functions and ensure `test_decoding` is installed and allowed
+The source peeks at WAL over SQL, emits committed changes in commit order, and advances the slot after the runtime acknowledges the batch. A NACK leaves the changes available for replay. A transaction can exceed `batch_size` because PostgreSQL checks the limit at commit boundaries. Size the runtime and broker for the largest transaction the publication can emit.
 
-The builtin backend uses ordinary SQL connections. A proxy must support its SQL
-and replication-slot operations; the connector does not open a replication-protocol
-connection. It does not create or require a publication.
+### Native PostgreSQL publications
+
+For `cdc_backend = "pgoutput"`, create the publication in the source database. PostgreSQL applies its publication membership, operation selection, and any row filters or column lists supported by that server version. The login must be able to read a logical slot.
+
+On Aurora PostgreSQL, configure logical replication for the cluster and connect to the writer endpoint with the required database privileges. [Aurora logical replication](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/AuroraPostgreSQL.Replication.Logical.html)
+
+```sql
+CREATE PUBLICATION order_changes FOR TABLE public.orders;
+SELECT pg_create_logical_replication_slot('iggy_orders', 'pgoutput');
+```
 
 ```toml
 [plugin_config]
+connection_string = "postgresql://iggy@localhost/iggy"
 mode = "cdc"
-tables = ["users", "orders"]
+cdc_backend = "pgoutput"
+publication = "order_changes"
+replication_slot = "iggy_orders"
+create_replication_slot = false
+tables = []
 capture_operations = ["INSERT", "UPDATE", "DELETE"]
+poll_interval = "5s"
+batch_size = 1000
 ```
 
-The `pg_replicate` backend is not implemented. Without `cdc_pg_replicate`, startup
-rejects it; with the feature, polling returns an unimplemented-backend error.
-`capture_operations` accepts uppercase INSERT/UPDATE/DELETE, and an empty array
-emits none. An empty `tables` array captures all tables. Filters apply after the
-slot read, so acknowledged slot advances also pass excluded changes.
+Each SQL peek decodes WAL from the slot restart position. Advancing the slot reads WAL again. Large transactions on unpublished tables can make an empty poll expensive. Increase `poll_interval` if repeated scans compete with database work. Set `partition_id = 0` on the Iggy source stream to preserve order.
 
-CDC emits a JSON envelope rather than applying polling payload extraction.
-Quoted `test_decoding` values, including JSONB and arrays, remain strings.
-Deletes carry replica-identity columns; updates can include `old_data` from
-an old-key tuple. Unchanged TOAST values become null, which does not establish
-that the stored database value is null. The generated timestamp is polling time,
-not a transaction commit timestamp.
+A new slot starts with subsequent changes. Load existing rows separately when a pipeline needs a baseline. To manage the slot through the connector, omit the SQL slot creation and set `create_replication_slot = true`. The connector always uses an existing publication. Keep the publication and the slot in place across restarts. A slot with a different output plugin or database causes startup to fail.
 
-The connector peeks at logical changes and advances the replication slot only
-after Iggy acknowledges the batch. A failed delivery leaves the slot unchanged
-so the next poll can read the same changes again.
+The pgoutput JSON envelope includes `schema_name`, `table_name`, `operation_type`, `data`, `old_data`, the transaction commit `timestamp`, `transaction_id`, `commit_lsn` and a zero-based `transaction_event_index`.
 
-Advancing the slot fast-forwards through the WAL range that was just peeked, so
-each acknowledged batch is decoded twice. Poll and decode errors do not change
-the connector's runtime status. Monitor `confirmed_flush_lsn`, retained WAL, and
-replication slot lag in PostgreSQL to detect a stuck CDC poller.
+A replay of the same transaction keeps its message IDs. New checkpoints derive the IDs from the database endpoint, database, slot, publication, PostgreSQL system identifier and WAL timeline. Existing checkpoints preserve the IDs that the source used before the upgrade. Reconfiguring the publication can change which events and positions PostgreSQL emits. One transaction can contain several events for a single key. Preserve their order downstream.
 
-### Slot Naming
+SQL NULL and a top-level JSON or JSONB null document both become JSON null. The typed sink writes SQL NULL for both. A destination that must distinguish them needs a separate indicator column.
 
-Each CDC connector must use a unique `replication_slot`. Setup accepts any
-pre-existing `test_decoding` slot, so two connectors pointed at the same
-database with the default `replication_slot = "iggy_slot"` will silently
-share one slot. Each connector peeks from and advances the same slot after
-delivery, so one connector can move the shared position past changes that the
-other has not processed.
-Set an explicit, distinct `replication_slot` per connector instance.
+An unchanged out-of-line TOAST column is absent from the update object. A key change includes the previous replica identity in `old_data`. A delete puts its replica identity in `data`. Use a primary key or a suitable replica identity for published updates and deletes. Full replica identity supplies additional old values at the cost of more WAL.
 
-### Decommissioning
+Booleans and integers are JSON primitives. JSON and JSONB decode into JSON values. NUMERIC, dates, PostgreSQL arrays and other text-format types retain PostgreSQL's text representation. Dense pgvector `vector` and `halfvec` values decode into JSON arrays. Install the extension before opening the source so it can resolve these types in the database catalog.
 
-A replication slot retains WAL for as long as it exists, regardless of
-whether a connector is still consuming it (`max_slot_wal_keep_size` defaults
-to `-1`, i.e. unbounded). Dropping a connector without dropping its slot
-leaves an orphaned slot that accumulates WAL indefinitely and can fill the
-disk. When decommissioning a CDC connector, drop its slot:
+To receive truncate notifications, add `"TRUNCATE"` to `capture_operations` and enable truncates in the publication. Each affected relation produces one event with an empty `data` object. An empty `tables` list captures all relations supplied by the publication. A nonempty list adds a client-side filter. Qualify names when schemas share a table name.
 
-```sql
-SELECT pg_drop_replication_slot('iggy_slot');
-```
+### Preserve JSON bytes through Iggy
+
+For PostgreSQL-to-PostgreSQL CDC or direct JSON-column delivery, set `json_as_raw = true` in the source plugin configuration and `schema = "raw"` on the source stream and the receiving sink stream. The payload still contains JSON. Raw transport passes the encoded bytes through Iggy without parsing JSON numbers into machine numeric types.
+
+Use it when a nested JSONB number must retain its precision or when the pipeline needs no JSON transforms. The default `false` keeps JSON available to runtime transforms. The paired PostgreSQL runtime examples use raw transport.
+
+### Existing test_decoding slots
+
+The default `cdc_backend = "builtin"` requires the `test_decoding` output plugin. It filters tables and INSERT, UPDATE and DELETE operations in the connector. It uses polling time and random message IDs. Quoted values retain the existing string representation, and unchanged TOAST values use JSON null. Both backends emit JSON envelopes. Payload-column extraction belongs to polling mode.
+
+### Slot retention and recovery
+
+Monitor `confirmed_flush_lsn`, `restart_lsn` and retained WAL in `pg_replication_slots`. A stopped or lagging source can retain WAL until the disk fills or the server invalidates the slot. A dedicated slot must have a single consumer.
+
+A saved CDC checkpoint binds the source to its database endpoint, database, slot, backend and publication. Keep the original endpoint name for a saved checkpoint, including when DNS changes. To bind a new endpoint, stop the pipeline, seed a consistent destination from the new slot snapshot, and start with fresh source and destination checkpoints.
+
+The checkpoint also records the PostgreSQL system identifier and WAL timeline. A timeline identifies a branch of the WAL history. The source checks both values on the same connection that reads or advances the slot. If either value changes, the source refuses the operation. After promotion to another timeline, seed the destination from the new slot snapshot and start with fresh source and destination checkpoints.
+
+Older checkpoints lack the WAL history. On upgrade, the source reads the existing slot again before it advances any previously acknowledged position. This can deliver the last batch twice.
+
+On a streaming standby, the source checks that the receiver and checkpoint share a timeline and that replay reached the start of streaming. The login needs access to the receiver statistics in `pg_stat_wal_receiver`, for example through `pg_read_all_stats`. If the standby cannot establish the replay timeline, use the writer endpoint.
+
+A missing slot on resume requires operator recovery. Starting from a newly created slot would leave a gap. When permanently decommissioning a connector, stop it and have the slot owner drop its slot. [PostgreSQL replication slot functions](https://www.postgresql.org/docs/current/functions-admin.html)
 
 ## Example Configs
 
@@ -499,6 +508,7 @@ payload_format = "json_direct"
 [[streams]]
 stream = "audit"
 topic = "changes"
+partition_id = 0
 schema = "json"
 batch_length = 100
 
@@ -515,20 +525,17 @@ capture_operations = ["INSERT", "UPDATE"]
 
 The connector automatically retries transient database errors (connection issues, deadlocks, serialization failures) with linear backoff. Configure with `max_retries` (default: 3) and `retry_delay` (default: `1s`). The actual delay is `retry_delay * attempt_number`. Non-transient errors fail immediately.
 
-Polling operations use the complete configured retry schedule. Database work performed after an ACK, such as deleting or marking rows and advancing a replication slot, uses the same schedule but shares a 10-second deadline across the batch. When the configured schedule exceeds that window, unfinished ACK operations remain staged and are retried before the connector polls new rows.
+After an ACK, row cleanup retries within a shared ten-second deadline. Each cleanup statement has a nine-second PostgreSQL timeout. The source retains unfinished cleanup in its checkpoint and retries it before polling more rows.
 
-ACK statements use a transaction-local 9-second server-side timeout so a stalled backend is cancelled before the 10-second ACK callback backstop expires. Polling and CDC reads retain the PostgreSQL connection's configured timeout.
+The next poll advances the replication slot after the runtime acknowledges the CDC batch. Slot advancement and CDC reads use the PostgreSQL connection’s configured timeout.
 
 The connector stops after three consecutive row-cleanup or replication-slot advance failures. This prevents permanent cleanup errors from stalling polling while the connector continues to report healthy progress, and prevents repeated CDC delivery while WAL continues to grow.
 
 ### SQL Injection Protection
 
-The generated polling and cleanup queries quote table/column identifiers and
-escape value literals. PostgreSQL infers value types from the compared columns,
-so numeric-looking TEXT keys keep their exact values. Custom queries use raw
-text substitution except for the quoted and escaped `$offset` value. Keep
-templates and configured names trusted and quote other substitutions as required
-by their SQL context.
+Generated queries quote identifiers and escape the saved watermark as a SQL literal. PostgreSQL reads the literal using the tracking column’s current type. This preserves exact decimal, text and BYTEA keys after a restart or type change when the saved value remains meaningful in the new ordering.
+
+Cleanup binds arrays of acknowledged keys and row versions, and resolves the key type inside the cleanup transaction. Custom query substitution quotes and escapes `$offset`. Keep the template and configured names trusted and quote other substitutions for their SQL context.
 
 ### Cursor and Checkpoint Limits
 
@@ -544,10 +551,11 @@ count until the runtime forwards the batch, saves its MessagePack checkpoint
 and sends Ack. Nack discards that candidate. Delivery followed by a failed
 checkpoint can duplicate messages; each poll assigns fresh random UUIDs.
 The default file checkpoint is `local_state/source_postgres.state`; the runtime
-also supports HTTP state storage. Missing or undecodable plugin state starts
-fresh, while storage access errors prevent startup. Stop the connector before
+also supports HTTP state storage. Polling starts fresh if its checkpoint is missing or unreadable. CDC refuses to start with an unreadable checkpoint. Storage access errors prevent startup. Stop the connector before
 resetting its checkpoint. Five consecutive Nacks stop the SDK polling loop.
 Delete/mark operations and CDC slot advances run after Ack, as described above.
+
+Use a separate connector key and checkpoint when switching a polling source to a different database or replacing a table. Polling checkpoints identify their tables by configured name, and pending cleanup contains database-local row versions. Finish pending cleanup against the original database before retiring its checkpoint.
 
 ## Usage with Sink Connector
 
@@ -586,5 +594,18 @@ enabled = true
 field = "data"
 ```
 
-**Option B - bypass the envelope** by configuring the source with `payload_column` and
-`payload_format = "json_direct"` to emit raw JSONB directly (see Payload Column Extraction above).
+**Option B** uses `payload_format = "row"` to publish the table columns directly. For a single JSON or JSONB column, set `payload_column` and use `payload_format = "json_direct"`.
+
+### Seed a PostgreSQL destination before starting pgoutput
+
+For an initial copy of an existing table, seed the destination from the snapshot PostgreSQL exports when it creates the slot. This gives the bulk copy and CDC the same starting point while the application continues to write. The initial rows go directly to the destination. Iggy carries subsequent changes.
+
+The example uses a whole-table publication for `public.items`, an empty destination with the same table definition, and PostgreSQL 16 clients. Prepare the required extensions and indexes in the destination. Keep the connectors stopped while loading it. A publication with row filters or a column list requires an initial copy with the same projection and predicates.
+
+1. In a regular source connection, run `CREATE PUBLICATION items_changes FOR TABLE public.items`.
+2. Open an interactive replication connection with `psql "dbname=source replication=database"`. Supply host, port and authentication as appropriate. Run `CREATE_REPLICATION_SLOT items_slot LOGICAL pgoutput (SNAPSHOT 'export');`. Keep that connection open and idle. Copy the returned `snapshot_name`.
+3. In a separate shell, set `SNAPSHOT_NAME` to that value. Run `pg_dump --dbname=source --snapshot="$SNAPSHOT_NAME" --table=public.items --strict-names --data-only --file=items.sql`. After the dump succeeds, close the replication connection. Monitor free space and retained WAL during the copy.
+4. Run `psql --dbname=destination --set=ON_ERROR_STOP=1 --single-transaction --file=items.sql` and verify the destination. Preserve the dump until the seed is accepted.
+5. Start the source with `cdc_backend = "pgoutput"`, `publication = "items_changes"`, `replication_slot = "items_slot"` and `create_replication_slot = false`. Use the CDC sink to apply changes to the populated table. The slot retains writes that committed after the snapshot, including writes made while the dump or restore was running.
+
+If the exporting connection closes before the dump can take its snapshot, start a fresh snapshot and slot for that copy. Pair each successful dump with its own slot. [PostgreSQL replication commands](https://www.postgresql.org/docs/16/protocol-replication.html) and [pg_dump snapshot option](https://www.postgresql.org/docs/16/app-pgdump.html).

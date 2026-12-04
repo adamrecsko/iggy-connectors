@@ -128,6 +128,14 @@ pub(crate) struct SinkApi {
         config_len: usize,
         log_callback: iggy_connector_sdk::LogCallback,
     ) -> i32,
+    iggy_sink_open_at_least_once: Option<
+        extern "C" fn(
+            id: u32,
+            config_ptr: *const u8,
+            config_len: usize,
+            log_callback: iggy_connector_sdk::LogCallback,
+        ) -> i32,
+    >,
     #[allow(clippy::too_many_arguments)]
     iggy_sink_consume: extern "C" fn(
         id: u32,

@@ -146,6 +146,8 @@ opentelemetry_sdk = { version = "0.33.1", features = [
     "experimental_trace_batch_span_processor_with_async_runtime",
 ] }
 parquet = "58.4.1"
+pges-replication = "0.2.1"
+pgvector = { version = "0.4.2", features = ["sqlx", "halfvec"] }
 pgwire = "0.42.1"
 postcard = { version = "1.1.3", features = ["alloc"] }
 prometheus-client = "0.26.0"

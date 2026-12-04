@@ -193,7 +193,7 @@ A `Sink` implementation uses the `sink_connector!` macro, which exposes the FFI 
 | [Meilisearch](sinks/meilisearch_sink/README.md)     | a Meilisearch index                                                     |
 | [MongoDB](sinks/mongodb_sink/README.md)             | a MongoDB collection                                                    |
 | [OTLP](sinks/otlp_sink/README.md)                   | OpenTelemetry backends, as OTLP log records over HTTP                   |
-| [PostgreSQL](sinks/postgres_sink/README.md)         | PostgreSQL tables                                                       |
+| [PostgreSQL](sinks/postgres_sink/README.md)         | PostgreSQL tables, with batched inserts, upserts and CDC application    |
 | [QuestDB](sinks/questdb_sink/README.md)             | QuestDB tables, through QWP over WebSocket, with store-and-forward      |
 | [Quickwit](sinks/quickwit_sink/README.md)           | a Quickwit index                                                        |
 | [RabbitMQ](sinks/rabbitmq_sink/README.md)           | RabbitMQ exchanges, through AMQP 0.9.1                                  |
@@ -215,7 +215,7 @@ A source produces messages to an Iggy stream and topic. Configure one `[[streams
 | [MQTT](sources/mqtt_source/README.md)                   | the topics of an MQTT 3.1.1 or MQTT 5 broker, with QoS 0, 1 or 2                             |
 | [OpenSearch](sources/opensearch_source/README.md)       | documents of OpenSearch indices and index patterns, by polling with a timestamp watermark    |
 | [Oracle](sources/oracle_xstream_source/README.md)       | Oracle Database row changes, through XStream Out (Oracle GoldenGate licence required)        |
-| [PostgreSQL](sources/postgres_source/README.md)         | PostgreSQL tables, by table polling or Change Data Capture                                   |
+| [PostgreSQL](sources/postgres_source/README.md)         | indexed table polling or Change Data Capture (CDC) with pgoutput and test_decoding           |
 | [Random](sources/random_source/README.md)               | random test messages, for testing and development                                            |
 
 ## Write a connector

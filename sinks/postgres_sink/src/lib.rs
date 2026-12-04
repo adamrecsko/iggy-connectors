@@ -15,33 +15,58 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod envelope;
+mod rows;
+
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use async_trait::async_trait;
+use envelope::EnvelopeWriter;
 use humantime::Duration as HumanDuration;
 use iggy_common::{DateTime, Utc};
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
 };
+use rows::RowWriter;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgArguments, PgPoolOptions};
+use sqlx::query::Query;
 use sqlx::{Pool, Postgres};
-use std::str::FromStr;
-use std::time::Duration;
-use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 
 sink_connector!(PostgresSink);
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_DELAY: &str = "1s";
-const MAX_BIND_PARAMETERS: usize = u16::MAX as usize;
+#[derive(Debug)]
+enum Writer {
+    Envelope(EnvelopeWriter),
+    Rows(RowWriter),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    #[default]
+    Insert,
+    Ignore,
+    Upsert,
+    Cdc,
+}
 
 #[derive(Debug)]
 pub struct PostgresSink {
     pub id: u32,
     pool: Option<Pool<Postgres>>,
     config: PostgresSinkConfig,
-    state: Mutex<State>,
+    writer: Option<Writer>,
+    at_least_once: bool,
+    messages_processed: AtomicU64,
+    insertion_errors: AtomicU64,
     verbose: bool,
     retry_delay: Duration,
 }
@@ -51,6 +76,16 @@ pub struct PostgresSinkConfig {
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_string: SecretString,
     pub target_table: String,
+    pub target_schema: Option<String>,
+    #[serde(default)]
+    pub write_mode: WriteMode,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub key_columns: Vec<String>,
+    pub source_table: Option<String>,
+    pub source_schema: Option<String>,
+    pub checkpoint_table: Option<String>,
     pub batch_size: Option<u32>,
     pub max_connections: Option<u32>,
     pub auto_create_table: Option<bool>,
@@ -89,12 +124,6 @@ impl PayloadFormat {
     }
 }
 
-#[derive(Debug)]
-struct State {
-    messages_processed: u64,
-    insertion_errors: u64,
-}
-
 impl PostgresSink {
     pub fn new(id: u32, config: PostgresSinkConfig) -> Self {
         let verbose = config.verbose_logging.unwrap_or(false);
@@ -106,10 +135,10 @@ impl PostgresSink {
             id,
             pool: None,
             config,
-            state: Mutex::new(State {
-                messages_processed: 0,
-                insertion_errors: 0,
-            }),
+            writer: None,
+            at_least_once: false,
+            messages_processed: AtomicU64::default(),
+            insertion_errors: AtomicU64::default(),
             verbose,
             retry_delay,
         }
@@ -123,8 +152,10 @@ impl Sink for PostgresSink {
             "Opening PostgreSQL sink connector with ID: {}. Target table: {}",
             self.id, self.config.target_table
         );
+        self.config.validate()?;
         self.connect().await?;
         self.ensure_table_exists().await?;
+        self.writer = Some(self.config.writer(self.get_pool()?).await?);
         Ok(())
     }
 
@@ -134,8 +165,25 @@ impl Sink for PostgresSink {
         messages_metadata: MessagesMetadata,
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error> {
-        self.process_messages(topic_metadata, &messages_metadata, &messages)
+        if self.config.write_mode == WriteMode::Cdc && !self.at_least_once {
+            return Err(Error::InvalidConfigValue(
+                "PostgreSQL CDC requires at_least_once delivery".into(),
+            ));
+        }
+        self.process_messages(topic_metadata, &messages_metadata, messages)
             .await
+    }
+
+    fn requires_at_least_once(&self) -> bool {
+        self.config.write_mode == WriteMode::Cdc
+    }
+
+    fn enable_at_least_once(&mut self) -> Result<(), Error> {
+        if self.config.write_mode == WriteMode::Insert {
+            return Err(Error::Unsupported("PostgreSQL strict inserts can conflict on redelivery. Configure write_mode as ignore, upsert or cdc.".into()));
+        }
+        self.at_least_once = true;
+        Ok(())
     }
 
     async fn close(&mut self) -> Result<(), Error> {
@@ -149,10 +197,11 @@ impl Sink for PostgresSink {
             );
         }
 
-        let state = self.state.lock().await;
         info!(
             "PostgreSQL sink ID: {} processed {} messages with {} errors",
-            self.id, state.messages_processed, state.insertion_errors
+            self.id,
+            self.messages_processed.load(Ordering::Relaxed),
+            self.insertion_errors.load(Ordering::Relaxed)
         );
         Ok(())
     }
@@ -161,9 +210,11 @@ impl Sink for PostgresSink {
 impl PostgresSink {
     async fn connect(&mut self) -> Result<(), Error> {
         let max_connections = self.config.max_connections.unwrap_or(10);
-        let redacted = redact_connection_string(self.config.connection_string.expose_secret());
 
-        info!("Connecting to PostgreSQL with max {max_connections} connections: {redacted}");
+        info!(
+            "Connecting PostgreSQL sink connector ID: {} with max {max_connections} connections",
+            self.id
+        );
 
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
@@ -188,11 +239,12 @@ impl PostgresSink {
 
         let pool = self.get_pool()?;
         let table_name = &self.config.target_table;
-        let quoted_table = quote_identifier(table_name)?;
+        let quoted_table = self.config.table(table_name)?;
         let include_metadata = self.config.include_metadata.unwrap_or(true);
         let include_checksum = self.config.include_checksum.unwrap_or(true);
         let include_origin_timestamp = self.config.include_origin_timestamp.unwrap_or(true);
-        let payload_type = self.payload_format().sql_type();
+        let payload_type =
+            PayloadFormat::from_config(self.config.payload_format.as_deref()).sql_type();
 
         let mut sql = format!("CREATE TABLE IF NOT EXISTS {quoted_table} (");
         sql.push_str("id DECIMAL(39, 0) PRIMARY KEY");
@@ -227,312 +279,217 @@ impl PostgresSink {
 
     async fn process_messages(
         &self,
-        topic_metadata: &TopicMetadata,
-        messages_metadata: &MessagesMetadata,
-        messages: &[ConsumedMessage],
+        topic: &TopicMetadata,
+        metadata: &MessagesMetadata,
+        mut messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error> {
         let pool = self.get_pool()?;
-        let params_per_row = Self::insert_columns(
-            self.config.include_metadata.unwrap_or(true),
-            self.config.include_checksum.unwrap_or(true),
-            self.config.include_origin_timestamp.unwrap_or(true),
-        )
-        .len();
-        let batch_size = (self.config.batch_size.unwrap_or(100).max(1) as usize)
-            .min(MAX_BIND_PARAMETERS / params_per_row);
+        let writer = self.writer.as_ref().ok_or(Error::InvalidState)?;
+        let chunk_size = match writer {
+            Writer::Envelope(writer) => writer.batch_size,
+            Writer::Rows(_) => self.config.batch_size.unwrap_or(100).max(1) as usize,
+        };
+        if self.config.write_mode == WriteMode::Cdc
+            && messages
+                .windows(2)
+                .any(|pair| pair[0].offset >= pair[1].offset)
+        {
+            return Err(Error::InvalidRecordValue(
+                "CDC offsets must increase within each partition batch".into(),
+            ));
+        }
         let mut last_error = None;
-        let mut msg_count = 0;
-        let mut insertion_errors = 0;
-
-        for batch in messages.chunks(batch_size) {
-            match self
-                .insert_batch(batch, topic_metadata, messages_metadata, pool)
-                .await
-            {
-                Ok(()) => msg_count += batch.len(),
+        let mut processed = 0;
+        for chunk in messages.chunks_mut(chunk_size) {
+            let result = match writer {
+                Writer::Envelope(writer) => writer.write(self, pool, topic, metadata, chunk).await,
+                Writer::Rows(writer) => writer.write(self, pool, topic, metadata, chunk).await,
+            };
+            match result {
+                Ok(()) => processed += chunk.len() as u64,
                 Err(error) => {
-                    insertion_errors += batch.len();
-                    error!("Failed to insert batch: {error}");
-                    last_error = Some(error);
+                    self.insertion_errors
+                        .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    error!(
+                        first_offset = chunk[0].offset,
+                        last_offset = chunk[chunk.len() - 1].offset,
+                        "PostgreSQL sink connector ID: {} failed to write chunk: {error}",
+                        self.id
+                    );
+                    if last_error
+                        .as_ref()
+                        .is_none_or(|error: &Error| !error.is_permanent())
+                    {
+                        last_error = Some(error);
+                    }
+                    if self.at_least_once {
+                        break;
+                    }
                 }
             }
         }
-
-        let mut state = self.state.lock().await;
-        state.messages_processed += msg_count as u64;
-        state.insertion_errors += insertion_errors as u64;
-
-        let table = &self.config.target_table;
+        self.messages_processed
+            .fetch_add(processed, Ordering::Relaxed);
         if self.verbose {
             info!(
-                "PostgreSQL sink ID: {} processed {msg_count} messages to table '{table}'",
+                "PostgreSQL sink connector ID: {} processed {processed} messages",
                 self.id
             );
         } else {
             debug!(
-                "PostgreSQL sink ID: {} processed {msg_count} messages to table '{table}'",
+                "PostgreSQL sink connector ID: {} processed {processed} messages",
                 self.id
             );
         }
-
         last_error.map_or(Ok(()), Err)
     }
 
-    async fn insert_batch(
-        &self,
-        messages: &[ConsumedMessage],
-        topic_metadata: &TopicMetadata,
-        messages_metadata: &MessagesMetadata,
-        pool: &Pool<Postgres>,
-    ) -> Result<(), Error> {
-        if messages.is_empty() {
-            return Ok(());
-        }
-
-        let table_name = &self.config.target_table;
-        let include_metadata = self.config.include_metadata.unwrap_or(true);
-        let include_checksum = self.config.include_checksum.unwrap_or(true);
-        let include_origin_timestamp = self.config.include_origin_timestamp.unwrap_or(true);
-        let payload_format = self.payload_format();
-
-        let (query, _params_per_row) = self.build_batch_insert_query(
-            table_name,
-            include_metadata,
-            include_checksum,
-            include_origin_timestamp,
-            messages.len(),
-        )?;
-
-        self.execute_batch_insert_with_retry(
-            pool,
-            &query,
-            messages,
-            topic_metadata,
-            messages_metadata,
-            include_metadata,
-            include_checksum,
-            include_origin_timestamp,
-            payload_format,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_batch_insert_with_retry(
-        &self,
-        pool: &Pool<Postgres>,
-        query: &str,
-        messages: &[ConsumedMessage],
-        topic_metadata: &TopicMetadata,
-        messages_metadata: &MessagesMetadata,
-        include_metadata: bool,
-        include_checksum: bool,
-        include_origin_timestamp: bool,
-        payload_format: PayloadFormat,
-    ) -> Result<(), Error> {
-        let max_retries = self.get_max_retries();
-        let retry_delay = self.retry_delay;
-        let mut attempts = 0u32;
-
+    async fn write_with_retry<F, T>(&self, mut write: F) -> Result<(), Error>
+    where
+        F: FnMut() -> T,
+        T: Future<Output = Result<(), sqlx::Error>>,
+    {
+        let mut attempt = 1;
         loop {
-            let result = self
-                .bind_and_execute_batch(
-                    pool,
-                    query,
-                    messages,
-                    topic_metadata,
-                    messages_metadata,
-                    include_metadata,
-                    include_checksum,
-                    include_origin_timestamp,
-                    payload_format,
-                )
-                .await;
-
-            match result {
-                Ok(_) => return Ok(()),
-                Err((e, is_transient)) => {
-                    attempts += 1;
-                    if !is_transient || attempts >= max_retries {
-                        error!("Batch insert failed after {attempts} attempts: {e}");
+            match write().await {
+                Ok(()) => return Ok(()),
+                Err(error) if is_transient_error(&error) => {
+                    if attempt >= self.get_max_retries() {
                         return Err(Error::CannotStoreData(format!(
-                            "Batch insert failed after {attempts} attempts: {e}"
+                            "PostgreSQL write failed after {attempt} attempts: {error}"
                         )));
                     }
                     warn!(
-                        "Transient database error (attempt {attempts}/{max_retries}): {e}. Retrying..."
+                        "PostgreSQL sink connector ID: {} retrying after attempt {attempt}: {error}",
+                        self.id
                     );
-                    tokio::time::sleep(retry_delay * attempts).await;
+                    tokio::time::sleep(self.retry_delay.saturating_mul(attempt)).await;
+                    attempt += 1;
+                }
+                Err(error) => {
+                    return Err(Error::InvalidRecordValue(format!(
+                        "PostgreSQL rejected write: {error}"
+                    )));
                 }
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn bind_and_execute_batch(
-        &self,
-        pool: &Pool<Postgres>,
-        query: &str,
-        messages: &[ConsumedMessage],
-        topic_metadata: &TopicMetadata,
-        messages_metadata: &MessagesMetadata,
-        include_metadata: bool,
-        include_checksum: bool,
-        include_origin_timestamp: bool,
-        payload_format: PayloadFormat,
-    ) -> Result<(), (sqlx::Error, bool)> {
-        let mut query_builder = sqlx::query(sqlx::AssertSqlSafe(query));
-
-        for message in messages {
-            let payload_bytes = message.payload.clone().try_into_vec().map_err(|e| {
-                let err_msg = format!("Failed to convert payload to bytes: {e}");
-                (sqlx::Error::Protocol(err_msg), false)
-            })?;
-
-            let timestamp = self.parse_timestamp(message.timestamp);
-            let origin_timestamp_val = self.parse_timestamp(message.origin_timestamp);
-
-            query_builder = query_builder.bind(message.id.to_string());
-
-            if include_metadata {
-                query_builder = query_builder
-                    .bind(message.offset as i64)
-                    .bind(timestamp)
-                    .bind(topic_metadata.stream.clone())
-                    .bind(topic_metadata.topic.clone())
-                    .bind(messages_metadata.partition_id as i32);
-            }
-
-            if include_checksum {
-                query_builder = query_builder.bind(message.checksum as i64);
-            }
-
-            if include_origin_timestamp {
-                query_builder = query_builder.bind(origin_timestamp_val);
-            }
-
-            query_builder = match payload_format {
-                PayloadFormat::Bytea => query_builder.bind(payload_bytes),
-                PayloadFormat::Json => {
-                    let json_value: serde_json::Value = serde_json::from_slice(&payload_bytes)
-                        .map_err(|e| {
-                            let err_msg = format!("Failed to parse payload as JSON: {e}");
-                            error!("{err_msg}");
-                            (sqlx::Error::Protocol(err_msg), false)
-                        })?;
-                    query_builder.bind(json_value)
-                }
-                PayloadFormat::Text => {
-                    let text_value = String::from_utf8(payload_bytes).map_err(|e| {
-                        let err_msg = format!("Failed to parse payload as UTF-8 text: {e}");
-                        error!("{err_msg}");
-                        (sqlx::Error::Protocol(err_msg), false)
-                    })?;
-                    query_builder.bind(text_value)
-                }
-            };
-        }
-
-        query_builder.execute(pool).await.map_err(|e| {
-            let is_transient = is_transient_error(&e);
-            (e, is_transient)
-        })?;
-
-        Ok(())
     }
 
     fn get_pool(&self) -> Result<&Pool<Postgres>, Error> {
         self.pool
             .as_ref()
-            .ok_or_else(|| Error::InitError("Database not connected".to_string()))
-    }
-
-    fn payload_format(&self) -> PayloadFormat {
-        PayloadFormat::from_config(self.config.payload_format.as_deref())
+            .ok_or_else(|| Error::InitError("Database not connected".into()))
     }
 
     fn get_max_retries(&self) -> u32 {
         self.config.max_retries.unwrap_or(DEFAULT_MAX_RETRIES)
     }
+}
 
-    fn parse_timestamp(&self, micros: u64) -> DateTime<Utc> {
-        DateTime::from_timestamp(
-            (micros / 1_000_000) as i64,
-            ((micros % 1_000_000) * 1_000) as u32,
-        )
-        .unwrap_or_else(Utc::now)
+impl PostgresSinkConfig {
+    async fn writer(&self, pool: &Pool<Postgres>) -> Result<Writer, Error> {
+        let table = self.table(&self.target_table)?;
+        if self.columns.is_empty() {
+            Ok(Writer::Envelope(EnvelopeWriter::new(self, &table)))
+        } else {
+            Ok(Writer::Rows(RowWriter::open(self, &table, pool).await?))
+        }
     }
 
-    fn build_batch_insert_query(
-        &self,
-        table_name: &str,
-        include_metadata: bool,
-        include_checksum: bool,
-        include_origin_timestamp: bool,
-        row_count: usize,
-    ) -> Result<(String, u32), Error> {
-        let quoted_table = quote_identifier(table_name)?;
-        let columns =
-            Self::insert_columns(include_metadata, include_checksum, include_origin_timestamp);
-        let params_per_row = columns.len() as u32;
-        let mut query = format!(
-            "INSERT INTO {quoted_table} ({}) VALUES ",
-            columns.join(", ")
-        );
-
-        let mut value_groups = Vec::with_capacity(row_count);
-        for row_idx in 0..row_count {
-            let base_param = (row_idx as u32) * params_per_row;
-            let mut values = format!("(${}::numeric", base_param + 1);
-            for i in 2..=params_per_row {
-                values.push_str(&format!(", ${}", base_param + i));
+    fn validate(&self) -> Result<(), Error> {
+        self.table(&self.target_table)?;
+        if self.max_connections == Some(0) {
+            return Err(Error::InvalidConfigValue(
+                "max_connections must be positive".into(),
+            ));
+        }
+        if self.write_mode != WriteMode::Cdc
+            && (self.source_table.is_some()
+                || self.source_schema.is_some()
+                || self.checkpoint_table.is_some())
+        {
+            return Err(Error::InvalidConfigValue(
+                "source_table, source_schema and checkpoint_table require write_mode = cdc".into(),
+            ));
+        }
+        if self.columns.is_empty() {
+            if !self.key_columns.is_empty()
+                || matches!(self.write_mode, WriteMode::Cdc | WriteMode::Upsert)
+            {
+                return Err(Error::InvalidConfigValue(
+                    "key_columns, cdc and upsert require a nonempty columns list".into(),
+                ));
             }
-            values.push(')');
-            value_groups.push(values);
+            return Ok(());
         }
-
-        query.push_str(&value_groups.join(", "));
-
-        Ok((query, params_per_row))
+        if self.auto_create_table == Some(true) {
+            return Err(Error::InvalidConfigValue(
+                "provision the destination table before configuring columns".into(),
+            ));
+        }
+        RowWriter::validate_config(self)
     }
 
-    fn insert_columns(
-        include_metadata: bool,
-        include_checksum: bool,
-        include_origin_timestamp: bool,
-    ) -> Vec<&'static str> {
-        let mut columns = vec!["id"];
-        if include_metadata {
-            columns.extend([
-                "iggy_offset",
-                "iggy_timestamp",
-                "iggy_stream",
-                "iggy_topic",
-                "iggy_partition_id",
-            ]);
+    fn table(&self, name: &str) -> Result<String, Error> {
+        let quoted = quote_identifier(name)?;
+        match &self.target_schema {
+            Some(schema) => Ok(format!("{}.{quoted}", quote_identifier(schema)?)),
+            None => Ok(quoted),
         }
-        if include_checksum {
-            columns.push("iggy_checksum");
-        }
-        if include_origin_timestamp {
-            columns.push("iggy_origin_timestamp");
-        }
-        columns.push("payload");
-        columns
     }
+}
+
+fn parse_timestamp(micros: u64) -> DateTime<Utc> {
+    DateTime::from_timestamp(
+        (micros / 1_000_000) as i64,
+        ((micros % 1_000_000) * 1_000) as u32,
+    )
+    .unwrap_or_else(Utc::now)
+}
+
+async fn execute_write(
+    query: Query<'_, Postgres, PgArguments>,
+    pool: &Pool<Postgres>,
+) -> Result<(), sqlx::Error> {
+    let mut connection = pool.acquire().await?;
+    let result = query.execute(&mut *connection).await.map(|_| ());
+    finish_write(connection, result)
+}
+
+fn finish_write(
+    mut connection: PoolConnection<Postgres>,
+    result: Result<(), sqlx::Error>,
+) -> Result<(), sqlx::Error> {
+    if result.as_ref().is_err_and(reconnect_after_error) {
+        connection.close_on_drop();
+    }
+    result
+}
+
+fn reconnect_after_error(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Io(_))
+        || error
+            .as_database_error()
+            .and_then(|db| db.code())
+            .is_some_and(|code| {
+                code.starts_with("08")
+                    || matches!(
+                        code.as_ref(),
+                        "25006" | "25P03" | "57P01" | "57P02" | "57P03"
+                    )
+            })
 }
 
 fn is_transient_error(e: &sqlx::Error) -> bool {
     match e {
-        sqlx::Error::Io(_) => true,
+        error if reconnect_after_error(error) => true,
         sqlx::Error::PoolTimedOut => true,
         sqlx::Error::PoolClosed => false,
         sqlx::Error::Protocol(_) => false,
         sqlx::Error::Database(db_err) => db_err.code().is_some_and(|code| {
-            matches!(
-                code.as_ref(),
-                "40001" | "40P01" | "57P01" | "57P02" | "57P03" | "08000" | "08003" | "08006"
-            )
+            code.starts_with("53")
+                || code.starts_with("58")
+                || matches!(code.as_ref(), "40001" | "40P01" | "55P03" | "57014")
         }),
         _ => false,
     }
@@ -540,36 +497,55 @@ fn is_transient_error(e: &sqlx::Error) -> bool {
 
 fn quote_identifier(name: &str) -> Result<String, Error> {
     if name.is_empty() {
-        return Err(Error::InitError("Table name cannot be empty".to_string()));
+        return Err(Error::InitError(
+            "PostgreSQL identifier cannot be empty".to_string(),
+        ));
     }
     if name.contains('\0') {
         return Err(Error::InitError(
-            "Table name cannot contain null characters".to_string(),
+            "PostgreSQL identifier cannot contain null characters".to_string(),
         ));
     }
     let escaped = name.replace('"', "\"\"");
     Ok(format!("\"{escaped}\""))
 }
 
-fn redact_connection_string(conn_str: &str) -> String {
-    if let Some(scheme_end) = conn_str.find("://") {
-        let scheme = &conn_str[..scheme_end + 3];
-        let rest = &conn_str[scheme_end + 3..];
-        let preview: String = rest.chars().take(3).collect();
-        return format!("{scheme}{preview}***");
-    }
-    let preview: String = conn_str.chars().take(3).collect();
-    format!("{preview}***")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_cdc_sink_when_opened_without_delivery_guarantee_should_refuse_before_connecting() {
+        extern "C" fn log(
+            _level: u8,
+            _target: *const u8,
+            _len: usize,
+            _message: *const u8,
+            _message_len: usize,
+        ) {
+        }
+        let config =
+            br#"{"connection_string":"invalid","target_table":"items","write_mode":"cdc"}"#;
+        let mut container = iggy_connector_sdk::sink::SinkContainer::new(1);
+        let status =
+            unsafe { container.open(1, config.as_ptr(), config.len(), log, PostgresSink::new) };
+        assert_eq!(
+            status,
+            iggy_connector_sdk::sink::SinkCallStatus::PermanentFailure.code()
+        );
+    }
 
     fn test_config() -> PostgresSinkConfig {
         PostgresSinkConfig {
             connection_string: SecretString::from("postgres://localhost/db"),
             target_table: "messages".to_string(),
+            target_schema: None,
+            write_mode: WriteMode::Insert,
+            columns: Vec::new(),
+            key_columns: Vec::new(),
+            source_table: None,
+            source_schema: None,
+            checkpoint_table: None,
             batch_size: Some(100),
             max_connections: None,
             auto_create_table: None,
@@ -594,6 +570,7 @@ mod tests {
                 .expect("Failed to configure lazy test pool");
             let mut sink = PostgresSink::new(1, config);
             sink.pool = Some(pool);
+            sink.writer = Some(sink.config.writer(sink.get_pool().unwrap()).await.unwrap());
             let result = sink
                 .consume(
                     &TopicMetadata {
@@ -617,12 +594,12 @@ mod tests {
                 )
                 .await;
             assert!(
-                matches!(result, Err(Error::CannotStoreData(_))),
+                matches!(result, Err(Error::InvalidJsonPayload)),
                 "{result:?}"
             );
-            let state = sink.state.lock().await;
-            assert_eq!(state.messages_processed, 0);
-            assert_eq!(state.insertion_errors, 1);
+
+            assert_eq!(sink.messages_processed.load(Ordering::Relaxed), 0);
+            assert_eq!(sink.insertion_errors.load(Ordering::Relaxed), 1);
         });
     }
 
@@ -637,6 +614,7 @@ mod tests {
                 .expect("Failed to configure lazy test pool");
             let mut sink = PostgresSink::new(1, config);
             sink.pool = Some(pool);
+            sink.writer = Some(sink.config.writer(sink.get_pool().unwrap()).await.unwrap());
 
             sink.consume(
                 &TopicMetadata {
@@ -704,57 +682,9 @@ mod tests {
     }
 
     #[test]
-    fn given_all_options_enabled_should_build_full_insert_query() {
-        let sink = PostgresSink::new(1, test_config());
-        let (query, param_count) = sink
-            .build_batch_insert_query("messages", true, true, true, 1)
-            .expect("Failed to build query");
-
-        assert!(query.contains("INSERT INTO \"messages\""));
-        assert!(query.contains("iggy_offset"));
-        assert!(query.contains("iggy_timestamp"));
-        assert!(query.contains("iggy_stream"));
-        assert!(query.contains("iggy_topic"));
-        assert!(query.contains("iggy_partition_id"));
-        assert!(query.contains("iggy_checksum"));
-        assert!(query.contains("iggy_origin_timestamp"));
-        assert!(query.contains("payload"));
-        assert_eq!(param_count, 9);
-    }
-
-    #[test]
-    fn given_metadata_disabled_should_build_minimal_insert_query() {
-        let sink = PostgresSink::new(1, test_config());
-        let (query, param_count) = sink
-            .build_batch_insert_query("messages", false, false, false, 1)
-            .expect("Failed to build query");
-
-        assert!(query.contains("INSERT INTO \"messages\""));
-        assert!(!query.contains("iggy_offset"));
-        assert!(!query.contains("iggy_checksum"));
-        assert!(!query.contains("iggy_origin_timestamp"));
-        assert!(query.contains("payload"));
-        assert_eq!(param_count, 2);
-    }
-
-    #[test]
-    fn given_only_checksum_enabled_should_include_checksum() {
-        let sink = PostgresSink::new(1, test_config());
-        let (query, param_count) = sink
-            .build_batch_insert_query("messages", false, true, false, 1)
-            .expect("Failed to build query");
-
-        assert!(!query.contains("iggy_offset"));
-        assert!(query.contains("iggy_checksum"));
-        assert!(!query.contains("iggy_origin_timestamp"));
-        assert_eq!(param_count, 3);
-    }
-
-    #[test]
     fn given_microseconds_should_parse_timestamp_correctly() {
-        let sink = PostgresSink::new(1, test_config());
         let micros: u64 = 1_767_225_600_000_000; // 2026-01-01 00:00:00 UTC
-        let dt = sink.parse_timestamp(micros);
+        let dt = parse_timestamp(micros);
 
         assert_eq!(dt.timestamp(), 1_767_225_600);
     }
@@ -802,24 +732,42 @@ mod tests {
     }
 
     #[test]
-    fn given_connection_string_with_credentials_should_redact() {
-        let conn = "postgres://user:password@localhost:5432/db";
-        let redacted = redact_connection_string(conn);
-        assert_eq!(redacted, "postgres://use***");
+    fn given_invalid_row_configuration_when_opening_should_fail_before_database_access() {
+        let config = test_config();
+        for patch in [
+            serde_json::json!({"max_connections":0}),
+            serde_json::json!({"write_mode":"upsert"}),
+            serde_json::json!({"columns":["id"],"write_mode":"upsert"}),
+            serde_json::json!({"columns":["a","a"]}),
+            serde_json::json!({"columns":["id"],"key_columns":["missing"],"write_mode":"ignore"}),
+            serde_json::json!({"columns":["id"],"auto_create_table":true}),
+            serde_json::json!({"source_schema":"public"}),
+            serde_json::json!({"write_mode":"cdc","columns":["id"],"key_columns":["id"]}),
+        ] {
+            let mut value = serde_json::to_value(&config).unwrap();
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let config: PostgresSinkConfig = serde_json::from_value(value).unwrap();
+            assert!(config.validate().is_err(), "{patch}");
+        }
     }
 
     #[test]
-    fn given_connection_string_without_scheme_should_redact() {
-        let conn = "localhost:5432/db";
-        let redacted = redact_connection_string(conn);
-        assert_eq!(redacted, "loc***");
+    fn given_target_schema_when_quoting_should_keep_each_identifier_literal() {
+        let mut config = test_config();
+        config.target_schema = Some("schema.with.dots".to_owned());
+        assert_eq!(config.table("a.b").unwrap(), "\"schema.with.dots\".\"a.b\"");
     }
 
     #[test]
-    fn given_postgresql_scheme_should_redact() {
-        let conn = "postgresql://admin:secret123@db.example.com:5432/mydb";
-        let redacted = redact_connection_string(conn);
-        assert_eq!(redacted, "postgresql://adm***");
+    fn given_strict_insert_when_enabling_at_least_once_should_explain_conflict_behavior() {
+        let mut sink = PostgresSink::new(1, test_config());
+        assert!(matches!(
+            sink.enable_at_least_once(),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -856,37 +804,5 @@ mod tests {
     fn given_identifier_with_sql_injection_should_escape() {
         let result = quote_identifier("messages\"; DROP TABLE users; --").expect("Failed to quote");
         assert_eq!(result, "\"messages\"\"; DROP TABLE users; --\"");
-    }
-
-    #[test]
-    fn given_batch_of_3_rows_should_build_multi_row_insert_query() {
-        let sink = PostgresSink::new(1, test_config());
-        let (query, params_per_row) = sink
-            .build_batch_insert_query("messages", true, true, true, 3)
-            .expect("Failed to build batch query");
-
-        // With all options: id + 5 metadata + checksum + origin_timestamp + payload = 9 params per row
-        assert_eq!(params_per_row, 9);
-
-        // Should have 3 value groups
-        assert!(query.contains("($1::numeric, $2, $3, $4, $5, $6, $7, $8, $9)"));
-        assert!(query.contains("($10::numeric, $11, $12, $13, $14, $15, $16, $17, $18)"));
-        assert!(query.contains("($19::numeric, $20, $21, $22, $23, $24, $25, $26, $27)"));
-    }
-
-    #[test]
-    fn given_batch_of_2_rows_minimal_should_build_correct_query() {
-        let sink = PostgresSink::new(1, test_config());
-        let (query, params_per_row) = sink
-            .build_batch_insert_query("messages", false, false, false, 2)
-            .expect("Failed to build batch query");
-
-        // With minimal options: id + payload = 2 params per row
-        assert_eq!(params_per_row, 2);
-
-        // Should have 2 value groups
-        assert!(query.contains("($1::numeric, $2)"));
-        assert!(query.contains("($3::numeric, $4)"));
-        assert!(!query.contains("$5"));
     }
 }

@@ -128,6 +128,16 @@ impl PostgresContainer {
         Self::start_with_image(postgres::Postgres::default().into()).await
     }
 
+    pub async fn start_with_pgvector() -> Result<Self, TestBinaryError> {
+        Self::start_with_image(
+            postgres::Postgres::default()
+                .with_name("pgvector/pgvector")
+                .with_tag("0.8.7-pg16-trixie")
+                .with_cmd(["-c", "wal_level=logical"]),
+        )
+        .await
+    }
+
     pub async fn start_with_logical_replication() -> Result<Self, TestBinaryError> {
         Self::start_with_image(postgres::Postgres::default().with_cmd([
             "-c",

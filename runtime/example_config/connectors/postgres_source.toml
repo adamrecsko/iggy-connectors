@@ -1,0 +1,42 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+type = "source"
+key = "postgres"
+enabled = false
+version = 0
+name = "PostgreSQL source"
+path = "<BASE_DIR>/target/release/libiggy_connector_postgres_source"
+
+[[streams]]
+stream = "database_changes"
+topic = "items"
+partition_id = 0
+schema = "raw"
+batch_length = 100
+
+[plugin_config]
+connection_string = "postgresql://localhost/catalog"
+mode = "cdc"
+json_as_raw = true
+cdc_backend = "pgoutput"
+replication_slot = "items_slot"
+create_replication_slot = false
+publication = "items_changes"
+tables = ["public.items"]
+poll_interval = "5s"
+backlog_poll_interval = "0ms"

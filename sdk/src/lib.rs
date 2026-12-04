@@ -165,6 +165,10 @@ pub trait Sink: Send + Sync {
         messages: Vec<ConsumedMessage>,
     ) -> Result<(), Error>;
 
+    fn requires_at_least_once(&self) -> bool {
+        false
+    }
+
     /// Called once after [`Sink::open`] when the sink is configured for at-least-once delivery.
     ///
     /// Returning `Ok` promises that, from now on, a successful [`Sink::consume`] never drops a
