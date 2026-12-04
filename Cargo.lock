@@ -5939,6 +5939,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "iggy_connector_oracle_xstream_source"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "blake3",
+ "dashmap",
+ "hex",
+ "humantime",
+ "iggy_common",
+ "iggy_connector_sdk",
+ "libloading",
+ "rmp-serde",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "iggy_connector_otlp_sink"
 version = "0.1.0"
 dependencies = [
@@ -6864,6 +6886,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "libm"
