@@ -60,6 +60,8 @@ verbose_logging = false
 | `include_checksum` | bool | `true` | Add the checksum column to a created static table |
 | `include_origin_timestamp` | bool | `true` | Add the origin timestamp column to a created static table |
 | `payload_format` | string | `json` | Static payload column format: `bytea` (`BYTES`), `json` or `text` (`STRING`) |
+| `request_timeout_ms` | u64 | `30000` | Maximum time for a flush with its acknowledgements, a table lookup, or a table creation |
+| `writer_buffer_wait_timeout_ms` | u64 | `60000` | Maximum time to wait for writer buffer memory |
 | `verbose_logging` | bool | `false` | Log one info line per batch |
 
 Add a `[plugin_config.tables."database.table"]` section to set `primary_keys`, `partitioned_by`, `bucket_keys`, `bucket_count`, and `properties` for a table that the sink creates. A table without `primary_keys` is a log table.
@@ -83,3 +85,5 @@ The sink waits for Fluss to acknowledge every row before `consume` returns. The 
 A message that the sink cannot convert or route is skipped. The other messages of the batch are still written, and the batch returns an error. With dynamic routing, a JSON value that cannot be decoded as its column type is written as null, and the rest of the row is kept. The sink does not count or log these nulls. A null in a column that does not allow nulls, such as a primary key column, makes the sink skip every message for that table in the batch.
 
 The runtime commits Iggy offsets on read and does not replay a failed batch. See [sink guide](/docs/connectors/sinks/sink#sample-implementation). End-to-end at-least-once delivery is therefore not guaranteed. A failed flush can leave some rows of the batch stored in Fluss.
+
+If Fluss does not answer a write, a table lookup, or a table creation within `request_timeout_ms`, the batch fails with a connection error. Rows that the sink already sent can still be stored. If the writer buffer stays full for `writer_buffer_wait_timeout_ms`, the row fails and the batch returns an error.
