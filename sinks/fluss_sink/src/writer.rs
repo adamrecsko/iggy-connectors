@@ -18,11 +18,16 @@
 use std::{
     collections::HashMap,
     fmt::{self},
+    ops::AddAssign,
+    str::FromStr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use arrow::array::{RecordBatch, StringArray};
+use arrow::{
+    array::{Array, RecordBatch, StringArray},
+    datatypes::{DataType, Schema},
+};
 use fluss::{
     client::{AppendWriter, FlussConnection, FlussTable, UpsertWriter, WriteResultFuture},
     error::{Error as FlussError, FlussError as FlussApiError},
@@ -39,8 +44,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_REQUEST: &str = "write";
 const TABLE_LOOKUP_REQUEST: &str = "table lookup";
 const TABLE_CREATION_REQUEST: &str = "table creation";
-/// Name of the optional column that selects upsert or delete per row.
+/// Name of the column that selects upsert or delete per row for `RowOperations::FromColumn`.
 const OPERATION_COLUMN_NAME: &str = "op";
+/// Value of `OPERATION_COLUMN_NAME` that upserts the row.
+const UPSERT_OPERATION: &str = "u";
 /// Value of `OPERATION_COLUMN_NAME` that deletes the row.
 const DELETE_OPERATION: &str = "d";
 
@@ -138,6 +145,11 @@ pub(crate) enum WriterError {
     },
 
     #[error(
+        "Fluss table '{table_path}' has a primary key but no STRING `op` column, so the sink cannot tell an upsert from a delete"
+    )]
+    MissingOperationColumn { table_path: TablePath },
+
+    #[error(
         "Failed to create row reader for arrow batch record for table: '{table_path}': {source}"
     )]
     CreateColumnarRow {
@@ -164,7 +176,9 @@ impl From<WriterError> for ConnectorError {
             WriterError::CloseConnection { .. } | WriterError::RequestTimeout { .. } => {
                 Self::Connection(message)
             }
-            WriterError::TableNotFound { .. } => Self::SchemaMismatch(message),
+            WriterError::TableNotFound { .. } | WriterError::MissingOperationColumn { .. } => {
+                Self::SchemaMismatch(message)
+            }
             WriterError::GetAdminClient { source }
             | WriterError::CreateTable { source, .. }
             | WriterError::GetTableFailed { source, .. }
@@ -283,30 +297,87 @@ enum RowOp {
     Delete,
 }
 
-impl From<&str> for RowOp {
-    fn from(value: &str) -> Self {
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("op must be \"u\" or \"d\"")]
+struct UnknownRowOp;
+
+impl FromStr for RowOp {
+    type Err = UnknownRowOp;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            DELETE_OPERATION => Self::Delete,
-            _ => Self::Upsert,
+            UPSERT_OPERATION => Ok(Self::Upsert),
+            DELETE_OPERATION => Ok(Self::Delete),
+            _ => Err(UnknownRowOp),
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowOperations {
+    UpsertAll,
+    FromColumn,
+}
+
+impl RowOperations {
+    pub(crate) fn supports(self, schema: &Schema) -> bool {
+        match self {
+            Self::UpsertAll => true,
+            Self::FromColumn => schema
+                .field_with_name(OPERATION_COLUMN_NAME)
+                .is_ok_and(|field| field.data_type() == &DataType::Utf8),
+        }
+    }
+
+    fn operation_column(
+        self,
+        table_path: &TablePath,
+        batch: &RecordBatch,
+    ) -> Result<Option<StringArray>, WriterError> {
+        match self {
+            Self::UpsertAll => Ok(None),
+            Self::FromColumn => batch
+                .column_by_name(OPERATION_COLUMN_NAME)
+                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| WriterError::MissingOperationColumn {
+                    table_path: table_path.clone(),
+                }),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stat {
     pub(crate) errors: u64,
     pub(crate) written: u64,
 }
 
+impl Stat {
+    pub(crate) fn from_written(written: u64) -> Self {
+        Self { errors: 0, written }
+    }
+}
+
+impl AddAssign for Stat {
+    fn add_assign(&mut self, other: Self) {
+        self.errors += other.errors;
+        self.written += other.written;
+    }
+}
+
 pub(crate) trait TableWriter {
-    /// Returns the number of rows that Fluss acknowledged. Any failed row fails the call, and
-    /// rows enqueued before the failure can still be stored.
+    /// Returns the rows that Fluss acknowledged as written and the rows skipped for an unknown
+    /// `op` as errors. Any failed row fails the call, and rows enqueued before the failure can
+    /// still be stored. Log tables ignore `row_operations`.
     async fn write_to_table(
         &self,
         table_path: &TablePath,
         table_descriptor: &TableDescriptor,
         batch: RecordBatch,
-    ) -> Result<u64, WriterError>;
+        row_operations: RowOperations,
+    ) -> Result<Stat, WriterError>;
 
     async fn create_table_if_not_exists(
         &self,
@@ -466,21 +537,32 @@ impl FlussWriter {
         table_path: &TablePath,
         table_descriptor: &TableDescriptor,
         batch: RecordBatch,
-    ) -> Result<u64, WriterError> {
-        let operations_column = batch
-            .column_by_name(OPERATION_COLUMN_NAME)
-            .and_then(|col| col.as_any().downcast_ref::<StringArray>())
-            .cloned();
+        row_operations: RowOperations,
+    ) -> Result<Stat, WriterError> {
+        let operations_column = row_operations.operation_column(table_path, &batch)?;
 
         let writer = self.create_upsert_writer(table_path).await?;
         let (rows, mut row) = to_columnar_row(table_path, table_descriptor, batch)?;
         let mut pending = Vec::with_capacity(rows);
         let mut enqueue_error = None;
+        let mut skipped_rows = 0usize;
+        let mut first_skipped = None;
         for i in 0..rows {
             row.set_row_id(i);
-            let row_op = operations_column
-                .as_ref()
-                .map_or(RowOp::Upsert, |column| RowOp::from(column.value(i)));
+            let row_op = match &operations_column {
+                None => RowOp::Upsert,
+                Some(column) => {
+                    let value = column.is_valid(i).then(|| column.value(i));
+                    match value.map(str::parse::<RowOp>) {
+                        Some(Ok(row_op)) => row_op,
+                        _ => {
+                            skipped_rows += 1;
+                            first_skipped.get_or_insert_with(|| (i, value.map(str::to_owned)));
+                            continue;
+                        }
+                    }
+                }
+            };
             let enqueued = match row_op {
                 RowOp::Upsert => writer.upsert(&row),
                 RowOp::Delete => writer.delete(&row),
@@ -493,11 +575,23 @@ impl FlussWriter {
                 }
             }
         }
-        self.within_request_timeout(WRITE_REQUEST, table_path, async {
-            self.flush_upserter(&writer, table_path).await?;
-            finish_rows(table_path, pending, enqueue_error).await
+        if let Some((row, value)) = first_skipped {
+            warn!(
+                "Fluss sink ID {}: Skipped {skipped_rows} rows for table '{table_path}' because op is not \"u\" or \"d\". First skipped row {row} has op {}",
+                self.connector_id,
+                value.map_or_else(|| "null".to_owned(), |value| format!("{value:?}"))
+            );
+        }
+        let written = self
+            .within_request_timeout(WRITE_REQUEST, table_path, async {
+                self.flush_upserter(&writer, table_path).await?;
+                finish_rows(table_path, pending, enqueue_error).await
+            })
+            .await?;
+        Ok(Stat {
+            errors: skipped_rows as u64,
+            written,
         })
-        .await
     }
 
     async fn get_table(&self, table_path: &TablePath) -> Result<FlussTable<'_>, WriterError> {
@@ -684,16 +778,25 @@ impl TableWriter for FlussWriter {
         table_path: &TablePath,
         table_descriptor: &TableDescriptor,
         batch: RecordBatch,
-    ) -> Result<u64, WriterError> {
+        row_operations: RowOperations,
+    ) -> Result<Stat, WriterError> {
         if table_descriptor.has_primary_key() {
-            self.upsert_or_delete_arrow_batch_as_rows(table_path, table_descriptor, batch)
-                .await
+            self.upsert_or_delete_arrow_batch_as_rows(
+                table_path,
+                table_descriptor,
+                batch,
+                row_operations,
+            )
+            .await
         } else if table_descriptor.is_partitioned() {
             // fallback to rows if table is partitioned
             self.append_record_batch_as_rows(table_path, table_descriptor, batch)
                 .await
+                .map(Stat::from_written)
         } else {
-            self.append_record_batch(table_path, batch).await
+            self.append_record_batch(table_path, batch)
+                .await
+                .map(Stat::from_written)
         }
     }
 
@@ -783,7 +886,7 @@ mod tests {
     use std::{future, sync::Arc, time::Duration};
 
     use arrow::{
-        array::StringArray,
+        array::{ArrayRef, Int32Array, StringArray},
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
@@ -794,7 +897,8 @@ mod tests {
     use iggy_connector_sdk::Error as ConnectorError;
 
     use super::{
-        TableWriterCache, WRITE_REQUEST, WriterError, to_columnar_row, with_request_timeout,
+        RowOp, RowOperations, Stat, TableWriterCache, UnknownRowOp, WRITE_REQUEST, WriterError,
+        to_columnar_row, with_request_timeout,
     };
 
     type ErrorConstructor = fn(String) -> ConnectorError;
@@ -1077,5 +1181,89 @@ mod tests {
         cache.evict(&orders_table());
 
         assert!(cache.get(&users_table()).is_some());
+    }
+
+    fn single_column_batch(name: &str, column: ArrayRef) -> RecordBatch {
+        let schema = Schema::new(vec![Field::new(name, column.data_type().clone(), true)]);
+        RecordBatch::try_new(Arc::new(schema), vec![column]).expect("batch should build")
+    }
+
+    #[test]
+    fn given_two_stats_when_adding_should_sum_errors_and_written() {
+        let mut stat = Stat::from_written(3);
+
+        stat += Stat {
+            errors: 2,
+            written: 1,
+        };
+
+        assert_eq!(
+            stat,
+            Stat {
+                errors: 2,
+                written: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn given_op_value_when_parsing_should_accept_only_u_and_d() {
+        assert_eq!("u".parse::<RowOp>(), Ok(RowOp::Upsert));
+        assert_eq!("d".parse::<RowOp>(), Ok(RowOp::Delete));
+        for value in ["", "U", "x", "upsert", "delete"] {
+            assert_eq!(value.parse::<RowOp>(), Err(UnknownRowOp));
+        }
+    }
+
+    #[test]
+    fn given_schema_when_checking_from_column_should_require_string_op_field() {
+        let schema = |data_type| Schema::new(vec![Field::new("op", data_type, true)]);
+
+        assert!(RowOperations::FromColumn.supports(&schema(DataType::Utf8)));
+        assert!(!RowOperations::FromColumn.supports(&schema(DataType::Int32)));
+        assert!(!RowOperations::FromColumn.supports(&Schema::empty()));
+        assert!(RowOperations::UpsertAll.supports(&Schema::empty()));
+    }
+
+    #[test]
+    fn given_op_column_when_upserting_all_should_ignore_it() {
+        let batch = single_column_batch("op", Arc::new(StringArray::from(vec!["d"])));
+
+        let column = RowOperations::UpsertAll
+            .operation_column(&orders_table(), &batch)
+            .expect("upsert all should not need an op column");
+
+        assert!(column.is_none());
+    }
+
+    #[test]
+    fn given_string_op_column_when_reading_from_column_should_return_it() {
+        let batch = single_column_batch("op", Arc::new(StringArray::from(vec!["u", "d"])));
+
+        let column = RowOperations::FromColumn
+            .operation_column(&orders_table(), &batch)
+            .expect("op column should be found")
+            .expect("op column should be returned");
+
+        assert_eq!(column.value(1), "d");
+    }
+
+    #[test]
+    fn given_missing_or_non_string_op_column_when_reading_from_column_should_return_schema_mismatch()
+     {
+        for batch in [
+            single_column_batch("id", Arc::new(StringArray::from(vec!["1"]))),
+            single_column_batch("op", Arc::new(Int32Array::from(vec![1]))),
+        ] {
+            let error = RowOperations::FromColumn
+                .operation_column(&orders_table(), &batch)
+                .expect_err("op column should be required");
+
+            assert!(matches!(error, WriterError::MissingOperationColumn { .. }));
+            assert!(matches!(
+                ConnectorError::from(error),
+                ConnectorError::SchemaMismatch(_)
+            ));
+        }
     }
 }

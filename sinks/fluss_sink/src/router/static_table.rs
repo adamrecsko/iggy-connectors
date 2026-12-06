@@ -31,7 +31,7 @@ use crate::{
         self, ColumnKind, RowContext, StaticTableBatchBuilder, StaticTableDescriptorBuilder,
         StaticTableLayout, create_extra_columns,
     },
-    writer::{Stat, TableWriter, WriterError},
+    writer::{RowOperations, Stat, TableWriter, WriterError},
 };
 
 #[derive(Debug)]
@@ -208,10 +208,11 @@ impl StaticTableRouter {
                 &self.table_path,
                 &table.entry.table_descriptor,
                 record_batch,
+                RowOperations::UpsertAll,
             )
             .await
         {
-            Ok(written) => stat.written += written,
+            Ok(write_stat) => stat += write_stat,
             Err(error) => {
                 if matches!(error, WriterError::TableNotFound { .. }) {
                     writer.evict_writer(&self.table_path);
@@ -257,7 +258,7 @@ mod tests {
     use crate::{
         PayloadFormat, ResolvedFlussSinkConfig,
         router::RouteOutcome,
-        writer::{Stat, TableWriter, WriterError},
+        writer::{RowOperations, Stat, TableWriter, WriterError},
     };
 
     const MESSAGE_TIMESTAMP: u64 = 1_700_000_000_123_456;
@@ -272,6 +273,7 @@ mod tests {
         table_path: TablePath,
         batch: RecordBatch,
         has_primary_key: bool,
+        row_operations: RowOperations,
     }
 
     #[derive(Default)]
@@ -313,7 +315,8 @@ mod tests {
             table_path: &TablePath,
             table_descriptor: &TableDescriptor,
             batch: RecordBatch,
-        ) -> Result<u64, WriterError> {
+            row_operations: RowOperations,
+        ) -> Result<Stat, WriterError> {
             if self.fail_table_write {
                 return Err(WriterError::ConnectionNotInitialized);
             }
@@ -331,8 +334,9 @@ mod tests {
                     table_path: table_path.clone(),
                     batch,
                     has_primary_key: table_descriptor.has_primary_key(),
+                    row_operations,
                 });
-            Ok(row_count as u64)
+            Ok(Stat::from_written(row_count as u64))
         }
 
         async fn create_table_if_not_exists(
@@ -656,6 +660,7 @@ mod tests {
         assert_eq!(table_writes.len(), 1);
 
         assert!(!table_writes[0].has_primary_key);
+        assert_eq!(table_writes[0].row_operations, RowOperations::UpsertAll);
     }
 
     #[test]
