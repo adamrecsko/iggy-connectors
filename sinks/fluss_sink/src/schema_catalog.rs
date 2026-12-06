@@ -144,6 +144,13 @@ impl SchemaCatalog {
             .insert(table.to_owned(), entry);
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.table_to_entry
+            .lock()
+            .expect("schema catalog mutex poisoned")
+            .len()
+    }
+
     pub(crate) fn evict(&self, table: &TablePath) {
         self.table_to_entry
             .lock()

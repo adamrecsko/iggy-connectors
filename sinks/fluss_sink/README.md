@@ -78,6 +78,8 @@ fields are added because missing fields use the connector defaults.
 | -------------------------- | ------ | ----------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `dynamic_routing`          | bool   | `false`           | `false` writes to one target table; `true` selects a table from each JSON payload.                               |
 | `dynamic_route_field`      | string | `"table"`         | JSON string field containing `database.table` when `dynamic_routing = true`.                                     |
+| `allowed_databases`        | array  | unset             | Databases that dynamic routing may write to. Messages for other databases are refused. Unset allows all.         |
+| `max_tables`               | usize  | `1000`            | Maximum number of tables that dynamic routing keeps open. Messages for further tables are refused.               |
 | `target_database`          | string | `"fluss"`         | Target database for static routing. The database must already exist.                                             |
 | `target_table`             | string | `"iggy_messages"` | Target table for static routing.                                                                                 |
 | `auto_create_table`        | bool   | `false`           | Create missing tables. The static table is checked at startup; multi-table targets are checked when first used.  |
@@ -89,8 +91,8 @@ fields are added because missing fields use the connector defaults.
 
 `target_database`, `target_table`, `include_metadata`, `include_checksum`,
 `include_origin_timestamp`, and `payload_format` apply to static routing.
-`dynamic_route_field` applies to dynamic routing. `tables` applies to automatic
-creation in either mode.
+`dynamic_route_field`, `allowed_databases`, and `max_tables` apply to dynamic
+routing. `tables` applies to automatic creation in either mode.
 
 ### Per-table creation settings
 
@@ -222,10 +224,16 @@ as errors.
 The `dynamic_route_field` value comes from the message payload, and the sink does not
 restrict it to the tables listed in `tables`. With `auto_create_table = true`,
 any producer that can write to the stream can make the sink create tables in
-any existing database. The sink also keeps one writer and one schema per
-routed table for its lifetime, with no limit. Enable automatic creation only
-for streams whose producers you trust, and set `auto_create_table = false` to
-route only to tables that already exist.
+any database that `allowed_databases` lists, or in any existing database when
+`allowed_databases` is unset. Set `allowed_databases` when you enable automatic
+creation. The sink refuses a message for another database, logs a warning, and
+counts the message as an error.
+
+The sink keeps one writer and one schema per routed table. When it already
+routes to `max_tables` tables, it refuses messages for a new table in the same
+way, and it does not look up or create that table. A dropped table frees its
+place. Concurrent topics can pass the limit by the number of topics that open a
+new table at the same time.
 
 Tables without a primary key receive appends. Tables with a primary key
 receive upserts, except when the resulting record batch has a `STRING` `op`

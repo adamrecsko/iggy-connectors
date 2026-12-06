@@ -38,6 +38,9 @@ verbose_logging = false
 target_database = "fluss"
 target_table = "iggy_messages"
 auto_create_table = true
+# Dynamic routing only. Leave allowed_databases unset to allow every database.
+# allowed_databases = ["fluss"]
+# max_tables = 1000
 include_metadata = true
 include_checksum = true
 include_origin_timestamp = true
