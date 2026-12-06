@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use fluss::{
     config::{Config as FlussConfig, NoKeyAssigner},
@@ -34,6 +34,8 @@ pub enum PayloadFormat {
 }
 
 const DEFAULT_FLUSS_WRITER_RETRIES: i32 = 3;
+const DEFAULT_WRITER_BUFFER_WAIT_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_TARGET_DATABASE: &str = "fluss";
 const DEFAULT_TARGET_TABLE: &str = "iggy_messages";
 const DEFAULT_DYNAMIC_ROUTE_FIELD: &str = "table";
@@ -57,6 +59,7 @@ pub struct FlussSinkConfig {
     pub writer_buffer_memory_size: Option<usize>,
     pub writer_buffer_wait_timeout_ms: Option<u64>,
     pub connect_timeout_ms: Option<u64>,
+    pub request_timeout_ms: Option<u64>,
     pub security_protocol: Option<String>,
     pub security_sasl_mechanism: Option<String>,
     pub security_sasl_username: Option<String>,
@@ -120,6 +123,7 @@ impl TableConfig {
 #[derive(Clone)]
 pub(crate) struct ResolvedFlussSinkConfig {
     pub(crate) fluss: FlussConfig,
+    pub(crate) request_timeout: Duration,
     pub(crate) target_database: String,
     pub(crate) target_table: String,
     pub(crate) auto_create_table: bool,
@@ -138,8 +142,10 @@ impl Default for ResolvedFlussSinkConfig {
         Self {
             fluss: FlussConfig {
                 writer_retries: DEFAULT_FLUSS_WRITER_RETRIES,
+                writer_buffer_wait_timeout_ms: DEFAULT_WRITER_BUFFER_WAIT_TIMEOUT_MS,
                 ..FlussConfig::default()
             },
+            request_timeout: Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS),
             target_database: DEFAULT_TARGET_DATABASE.to_owned(),
             target_table: DEFAULT_TARGET_TABLE.to_owned(),
             auto_create_table: DEFAULT_AUTO_CREATE_TABLE,
@@ -218,6 +224,9 @@ impl From<FlussSinkConfig> for ResolvedFlussSinkConfig {
 
         Self {
             fluss,
+            request_timeout: config
+                .request_timeout_ms
+                .map_or(defaults.request_timeout, Duration::from_millis),
             target_database: config.target_database.unwrap_or(defaults.target_database),
             target_table: config.target_table.unwrap_or(defaults.target_table),
             auto_create_table: config
@@ -262,14 +271,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, time::Duration};
 
     use fluss::config::Config as FlussConfig;
     use serde_json::json;
 
     use super::{
-        DEFAULT_FLUSS_WRITER_RETRIES, FlussSinkConfig, PayloadFormat, ResolvedFlussSinkConfig,
-        TableConfig,
+        DEFAULT_FLUSS_WRITER_RETRIES, DEFAULT_REQUEST_TIMEOUT_MS,
+        DEFAULT_WRITER_BUFFER_WAIT_TIMEOUT_MS, FlussSinkConfig, PayloadFormat,
+        ResolvedFlussSinkConfig, TableConfig,
     };
 
     #[test]
@@ -279,6 +289,7 @@ mod tests {
         let actual = serde_json::to_value(fluss_config).expect("Fluss config should serialize");
         let expected = serde_json::to_value(FlussConfig {
             writer_retries: DEFAULT_FLUSS_WRITER_RETRIES,
+            writer_buffer_wait_timeout_ms: DEFAULT_WRITER_BUFFER_WAIT_TIMEOUT_MS,
             ..FlussConfig::default()
         })
         .expect("Fluss config should serialize");
@@ -316,7 +327,14 @@ mod tests {
 
         assert_eq!(config.fluss.writer_batch_size, 2 * 1024 * 1024);
         assert_eq!(config.fluss.writer_retries, DEFAULT_FLUSS_WRITER_RETRIES);
-        assert_eq!(config.fluss.writer_buffer_wait_timeout_ms, u64::MAX);
+        assert_eq!(
+            config.fluss.writer_buffer_wait_timeout_ms,
+            DEFAULT_WRITER_BUFFER_WAIT_TIMEOUT_MS
+        );
+        assert_eq!(
+            config.request_timeout,
+            Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS)
+        );
         assert_eq!(config.payload_format, PayloadFormat::Json);
         assert_eq!(config.target_database, "analytics");
         assert_eq!(config.target_table, "events");
@@ -391,6 +409,17 @@ mod tests {
         let fluss_config = ResolvedFlussSinkConfig::from(config).fluss;
 
         assert_eq!(fluss_config.writer_buffer_wait_timeout_ms, 100);
+    }
+
+    #[test]
+    fn given_request_timeout_when_converting_should_use_value() {
+        let config: FlussSinkConfig = serde_json::from_value(json!({
+            "request_timeout_ms": 250
+        }))
+        .expect("Request timeout should deserialize");
+        let config = ResolvedFlussSinkConfig::from(config);
+
+        assert_eq!(config.request_timeout, Duration::from_millis(250));
     }
 
     #[test]

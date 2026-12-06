@@ -135,8 +135,9 @@ unless Fluss is configured to create them automatically.
 | `writer_enable_idempotence`               | bool   | `true`                   | Add writer IDs and per-bucket sequence numbers so Fluss can deduplicate retried batches.                                                 |
 | `writer_max_inflight_requests_per_bucket` | usize  | `5`                      | Maximum unacknowledged requests per bucket. Idempotent writes require a value no greater than `5`.                                       |
 | `writer_buffer_memory_size`               | usize  | `67108864`               | Total memory in bytes available for buffered write batches.                                                                              |
-| `writer_buffer_wait_timeout_ms`           | u64    | no limit                 | Maximum time in milliseconds to wait for writer buffer memory. Leave unset to wait without a limit.                                      |
+| `writer_buffer_wait_timeout_ms`           | u64    | `60000`                  | Maximum time in milliseconds to wait for writer buffer memory. When the wait ends, the row fails and the batch returns an error.         |
 | `connect_timeout_ms`                      | u64    | `15000`                  | TCP connection timeout in milliseconds.                                                                                                  |
+| `request_timeout_ms`                      | u64    | `30000`                  | Maximum time in milliseconds for a flush with its acknowledgements, a table lookup, or a table creation.                                 |
 
 Idempotent writes require `writer_acks = "all"` or `"-1"`,
 `writer_retries > 0`, and
@@ -331,7 +332,8 @@ and timestamps must be recreated or migrated before using this schema.
 For each consumed batch, the sink converts messages into Arrow rows, opens an
 append or upsert writer for each destination table, and flushes queued writes.
 Message conversion and row-write errors are counted by the sink and logged.
-Any such error, or a failed flush, returns an error for the batch. The sink reports its accumulated
+Any such error, a failed flush, or a request that exceeds `request_timeout_ms`
+returns an error for the batch. The sink reports its accumulated
 processed and error counts when it closes, then closes the Fluss connection
 with a 30-second graceful shutdown timeout.
 
