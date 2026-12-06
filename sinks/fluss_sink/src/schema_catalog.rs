@@ -35,7 +35,7 @@ use tracing::warn;
 
 use crate::{
     config::TableConfig,
-    writer::{self, TableWriter},
+    writer::{self, RowOperations, TableWriter, WriterError},
 };
 
 #[derive(Debug, Error)]
@@ -164,19 +164,24 @@ impl SchemaCatalog {
         messages: &[ConsumedMessage],
         writer: &impl TableWriter,
     ) -> Result<Arc<SchemaEntry>, Error> {
-        let table_descriptor = sample_and_infer_schema(messages)
+        let infer_failed = |err: Error| Error::InferSchemaFailed {
+            table_path: table.to_owned(),
+            reason: err.to_string(),
+        };
+        let schema = sample_and_infer_schema(messages)
             .and_then(|schema| drop_null_fields(self.connector_id, schema, table))
-            .and_then(|schema| {
-                table_descriptor_from_schema(
-                    &schema,
-                    table,
-                    self.table_config.get(&table.to_string()),
-                )
-            })
-            .map_err(|err| Error::InferSchemaFailed {
+            .map_err(infer_failed)?;
+        let table_descriptor =
+            table_descriptor_from_schema(&schema, table, self.table_config.get(&table.to_string()))
+                .map_err(infer_failed)?;
+        // Only the multi-table router infers tables, and it reads deletes from the op column. A
+        // table created without it would refuse every later write.
+        if table_descriptor.has_primary_key() && !RowOperations::FromColumn.supports(&schema) {
+            return Err(WriterError::MissingOperationColumn {
                 table_path: table.to_owned(),
-                reason: err.to_string(),
-            })?;
+            }
+            .into());
+        }
         writer
             .create_table_if_not_exists(table, &table_descriptor)
             .await?;
@@ -323,7 +328,7 @@ mod tests {
     use super::{Error, SchemaCatalog, sample_and_infer_schema, table_descriptor_from_schema};
     use crate::{
         config::TableConfig,
-        writer::{TableWriter, WriterError},
+        writer::{RowOperations, Stat, TableWriter, WriterError},
     };
 
     #[derive(Default)]
@@ -340,7 +345,8 @@ mod tests {
             _table_path: &TablePath,
             _table_descriptor: &TableDescriptor,
             _batch: arrow::record_batch::RecordBatch,
-        ) -> Result<u64, WriterError> {
+            _row_operations: RowOperations,
+        ) -> Result<Stat, WriterError> {
             unreachable!("schema catalog does not write rows")
         }
 
@@ -659,6 +665,62 @@ mod tests {
                 .is_empty()
         );
         assert!(catalog.get_schema_entry(&table).is_none());
+    }
+
+    #[test]
+    fn given_primary_key_without_op_field_when_inferring_should_not_create_or_cache_table() {
+        let table = TablePath::new("fluss", "orders");
+        let catalog = SchemaCatalog::new(
+            1,
+            HashMap::from([(
+                table.to_string(),
+                TableConfig {
+                    primary_keys: Some(vec!["id".to_owned()]),
+                    ..TableConfig::default()
+                },
+            )]),
+        );
+        let writer = RecordingWriter::default();
+        let messages = [json_message(1, r#"{"id":1}"#)];
+
+        let error = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
+            .expect_err("Primary-key table without op should not be created");
+
+        assert!(matches!(
+            error,
+            Error::Writer(WriterError::MissingOperationColumn { table_path }) if table_path == table
+        ));
+        assert!(
+            writer
+                .created
+                .lock()
+                .expect("created tables lock should not be poisoned")
+                .is_empty()
+        );
+        assert!(catalog.get_schema_entry(&table).is_none());
+    }
+
+    #[test]
+    fn given_primary_key_with_op_field_when_inferring_should_create_table() {
+        let table = TablePath::new("fluss", "orders");
+        let catalog = SchemaCatalog::new(
+            1,
+            HashMap::from([(
+                table.to_string(),
+                TableConfig {
+                    primary_keys: Some(vec!["id".to_owned()]),
+                    ..TableConfig::default()
+                },
+            )]),
+        );
+        let writer = RecordingWriter::default();
+        let messages = [json_message(1, r#"{"id":1,"op":"u"}"#)];
+
+        let entry = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
+            .expect("Primary-key table with op should be created");
+
+        assert!(entry.table_descriptor.has_primary_key());
+        assert!(entry.arrow_schema.field_with_name("op").is_ok());
     }
 
     #[test]

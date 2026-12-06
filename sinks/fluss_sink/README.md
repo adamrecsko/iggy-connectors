@@ -208,7 +208,13 @@ with automatic creation enabled, it infers columns and types from the JSON
 messages in the first batch for that table, then applies its `tables` settings.
 Nested JSON objects and arrays become corresponding Fluss fields. Later
 messages use the cached schema; the sink does not evolve an existing table.
-Payload fields absent from that schema are ignored.
+
+The sink drops payload fields that are not columns of the table schema. It
+does not log or count them, and it writes the rest of the row. With automatic
+creation, this includes a field that first appears after the first batch for
+the table. It also includes a field whose sampled values in the first batch
+were all null or empty, but the sink logs a warning with those column names
+when it creates the table.
 
 Each JSON value is decoded as the type of its column in that schema. A JSON
 number or boolean becomes text only when its column is `STRING`, for example
@@ -235,12 +241,14 @@ way, and it does not look up or create that table. A dropped table frees its
 place. Concurrent topics can pass the limit by the number of topics that open a
 new table at the same time.
 
-Tables without a primary key receive appends. Tables with a primary key
-receive upserts, except when the resulting record batch has a `STRING` `op`
-column with value `"d"`; those rows are deleted. Any other `op` value, or a
-missing `op` column, results in an upsert. To use deletes with an existing
-table, include `op` as a `STRING` column in its schema. The `table` and `op`
-fields are regular columns when they are present in the table schema.
+Tables without a primary key receive appends. A table with a primary key
+must have a `STRING` `op` column. Rows with `op` value `"u"` are upserted and
+rows with `"d"` are deleted. The sink skips rows with any other or a null `op`
+value, logs one warning per batch, and counts them as errors. The sink refuses
+writes to a primary-key table without that column and counts its rows as
+errors. With automatic creation, the sink creates a primary-key table only when
+the first batch for it has a string `op` field. The `table` and `op` fields are
+regular columns when they are present in the table schema.
 
 Messages without a valid route are skipped. If a table cannot be found and
 `auto_create_table = false`, messages for that table are skipped. The sink
