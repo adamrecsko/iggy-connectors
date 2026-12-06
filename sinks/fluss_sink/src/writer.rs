@@ -36,6 +36,9 @@ use tracing::warn;
 use crate::ResolvedFlussSinkConfig;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_REQUEST: &str = "write";
+const TABLE_LOOKUP_REQUEST: &str = "table lookup";
+const TABLE_CREATION_REQUEST: &str = "table creation";
 /// Name of the optional column that selects upsert or delete per row.
 const OPERATION_COLUMN_NAME: &str = "op";
 /// Value of `OPERATION_COLUMN_NAME` that deletes the row.
@@ -124,6 +127,15 @@ pub(crate) enum WriterError {
         #[source]
         source: Box<FlussError>,
     },
+    #[error(
+        "Fluss did not answer the {operation} for table '{table_path}' within {} ms",
+        timeout.as_millis()
+    )]
+    RequestTimeout {
+        operation: &'static str,
+        table_path: TablePath,
+        timeout: Duration,
+    },
 
     #[error(
         "Failed to create row reader for arrow batch record for table: '{table_path}': {source}"
@@ -149,7 +161,9 @@ impl From<WriterError> for ConnectorError {
                 Self::InitError(message)
             }
             WriterError::InvalidWriterConfig { .. } => Self::InvalidConfigValue(message),
-            WriterError::CloseConnection { .. } => Self::Connection(message),
+            WriterError::CloseConnection { .. } | WriterError::RequestTimeout { .. } => {
+                Self::Connection(message)
+            }
             WriterError::TableNotFound { .. } => Self::SchemaMismatch(message),
             WriterError::GetAdminClient { source }
             | WriterError::CreateTable { source, .. }
@@ -274,15 +288,6 @@ impl From<&str> for RowOp {
         match value {
             DELETE_OPERATION => Self::Delete,
             _ => Self::Upsert,
-        }
-    }
-}
-
-impl fmt::Display for RowOp {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Upsert => formatter.write_str("upsert"),
-            Self::Delete => formatter.write_str("delete"),
         }
     }
 }
@@ -419,10 +424,13 @@ impl FlussWriter {
         let pending = writer
             .append_arrow_batch(batch)
             .map_err(|source| WriterError::append_arrow_batch(table_path, source))?;
-        self.flush_appender(&writer, table_path).await?;
-        pending
-            .await
-            .map_err(|source| WriterError::write_rejected(table_path, source))?;
+        self.within_request_timeout(WRITE_REQUEST, table_path, async {
+            self.flush_appender(&writer, table_path).await?;
+            pending
+                .await
+                .map_err(|source| WriterError::write_rejected(table_path, source))
+        })
+        .await?;
         Ok(rows)
     }
 
@@ -446,8 +454,11 @@ impl FlussWriter {
                 }
             }
         }
-        self.flush_appender(&writer, table_path).await?;
-        finish_rows(table_path, pending, enqueue_error).await
+        self.within_request_timeout(WRITE_REQUEST, table_path, async {
+            self.flush_appender(&writer, table_path).await?;
+            finish_rows(table_path, pending, enqueue_error).await
+        })
+        .await
     }
 
     async fn upsert_or_delete_arrow_batch_as_rows(
@@ -482,11 +493,23 @@ impl FlussWriter {
                 }
             }
         }
-        self.flush_upserter(&writer, table_path).await?;
-        finish_rows(table_path, pending, enqueue_error).await
+        self.within_request_timeout(WRITE_REQUEST, table_path, async {
+            self.flush_upserter(&writer, table_path).await?;
+            finish_rows(table_path, pending, enqueue_error).await
+        })
+        .await
     }
 
     async fn get_table(&self, table_path: &TablePath) -> Result<FlussTable<'_>, WriterError> {
+        self.within_request_timeout(
+            TABLE_LOOKUP_REQUEST,
+            table_path,
+            self.fetch_table(table_path),
+        )
+        .await
+    }
+
+    async fn fetch_table(&self, table_path: &TablePath) -> Result<FlussTable<'_>, WriterError> {
         let connection = self.get_connection()?;
 
         // The fluss get table API at the moment, doesn't return a specific error for table not
@@ -594,6 +617,15 @@ impl FlussWriter {
         Ok(writer)
     }
 
+    async fn within_request_timeout<T>(
+        &self,
+        operation: &'static str,
+        table_path: &TablePath,
+        request: impl Future<Output = Result<T, WriterError>>,
+    ) -> Result<T, WriterError> {
+        with_request_timeout(self.config.request_timeout, operation, table_path, request).await
+    }
+
     async fn flush_appender(
         &self,
         writer: &AppendWriter,
@@ -629,17 +661,22 @@ impl TableWriter for FlussWriter {
         table_path: &TablePath,
         table_descriptor: &TableDescriptor,
     ) -> Result<(), WriterError> {
-        self.get_connection()?
-            .get_admin()
-            .map_err(|source| WriterError::GetAdminClient {
-                source: Box::new(source),
-            })?
-            .create_table(table_path, table_descriptor, true)
-            .await
-            .map_err(|source| WriterError::CreateTable {
-                table_path: table_path.clone(),
-                source: Box::new(source),
-            })
+        let admin =
+            self.get_connection()?
+                .get_admin()
+                .map_err(|source| WriterError::GetAdminClient {
+                    source: Box::new(source),
+                })?;
+        self.within_request_timeout(TABLE_CREATION_REQUEST, table_path, async {
+            admin
+                .create_table(table_path, table_descriptor, true)
+                .await
+                .map_err(|source| WriterError::CreateTable {
+                    table_path: table_path.clone(),
+                    source: Box::new(source),
+                })
+        })
+        .await
     }
 
     async fn write_to_table(
@@ -677,6 +714,25 @@ impl TableWriter for FlussWriter {
     fn evict_writer(&self, table_path: &TablePath) {
         self.cache.evict(table_path);
     }
+}
+
+/// fluss-rs bounds only the connect call. A server that accepts the connection and never answers
+/// would otherwise block `consume` forever, with no error and no log line.
+async fn with_request_timeout<T>(
+    timeout: Duration,
+    operation: &'static str,
+    table_path: &TablePath,
+    request: impl Future<Output = Result<T, WriterError>>,
+) -> Result<T, WriterError> {
+    tokio::time::timeout(timeout, request)
+        .await
+        .unwrap_or_else(|_| {
+            Err(WriterError::RequestTimeout {
+                operation,
+                table_path: table_path.clone(),
+                timeout,
+            })
+        })
 }
 
 async fn await_acknowledgements(
@@ -724,7 +780,7 @@ fn to_columnar_row(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{future, sync::Arc, time::Duration};
 
     use arrow::{
         array::StringArray,
@@ -737,9 +793,48 @@ mod tests {
     };
     use iggy_connector_sdk::Error as ConnectorError;
 
-    use super::{TableWriterCache, WriterError, to_columnar_row};
+    use super::{
+        TableWriterCache, WRITE_REQUEST, WriterError, to_columnar_row, with_request_timeout,
+    };
 
     type ErrorConstructor = fn(String) -> ConnectorError;
+
+    #[tokio::test(start_paused = true)]
+    async fn given_unanswered_request_when_timeout_elapses_should_return_connection_error() {
+        let table = TablePath::new("fluss", "orders");
+
+        let error = with_request_timeout(
+            Duration::from_millis(100),
+            WRITE_REQUEST,
+            &table,
+            future::pending::<Result<(), WriterError>>(),
+        )
+        .await
+        .expect_err("An unanswered request should time out");
+
+        assert!(matches!(
+            &error,
+            WriterError::RequestTimeout { operation, timeout, .. }
+                if *operation == WRITE_REQUEST && *timeout == Duration::from_millis(100)
+        ));
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::Connection(_)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_answered_request_when_within_timeout_should_return_its_result() {
+        let table = TablePath::new("fluss", "orders");
+
+        let rows = with_request_timeout(Duration::from_millis(100), WRITE_REQUEST, &table, async {
+            Ok::<_, WriterError>(7)
+        })
+        .await
+        .expect("An answered request should keep its result");
+
+        assert_eq!(rows, 7);
+    }
 
     fn string_table_descriptor() -> TableDescriptor {
         let schema = fluss::metadata::Schema::builder()
