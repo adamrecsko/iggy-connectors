@@ -31,7 +31,7 @@ use crate::{
     ResolvedFlussSinkConfig,
     router::RouteOutcome,
     schema_catalog::{SchemaCatalog, SchemaEntry},
-    writer::{Stat, TableWriter, WriterError},
+    writer::{RowOperations, Stat, TableWriter, WriterError},
 };
 
 #[derive(Debug)]
@@ -147,10 +147,15 @@ impl MultiTableRouter {
             if let Some(batch) = batch {
                 let batch_len = batch.num_rows();
                 match writer
-                    .write_to_table(&table, &entry.table_descriptor, batch)
+                    .write_to_table(
+                        &table,
+                        &entry.table_descriptor,
+                        batch,
+                        RowOperations::FromColumn,
+                    )
                     .await
                 {
-                    Ok(written) => outcome.stat.written += written,
+                    Ok(write_stat) => outcome.stat += write_stat,
                     Err(error) => {
                         if matches!(error, WriterError::TableNotFound { .. }) {
                             self.schema_catalog.evict(&table);
@@ -338,12 +343,13 @@ mod tests {
         ResolvedFlussSinkConfig,
         config::TableConfig,
         router::RouteOutcome,
-        writer::{TableWriter, WriterError},
+        writer::{RowOperations, Stat, TableWriter, WriterError},
     };
 
     struct TableWrite {
         table_path: TablePath,
         has_primary_key: bool,
+        row_operations: RowOperations,
         rows: usize,
     }
 
@@ -355,6 +361,7 @@ mod tests {
         writes: Mutex<Vec<TableWrite>>,
         fail_create: bool,
         failing_writes: Vec<TablePath>,
+        skipped_rows_per_write: u64,
     }
 
     impl TableWriter for RecordingWriter {
@@ -363,7 +370,8 @@ mod tests {
             table_path: &TablePath,
             table_descriptor: &TableDescriptor,
             batch: RecordBatch,
-        ) -> Result<u64, WriterError> {
+            row_operations: RowOperations,
+        ) -> Result<Stat, WriterError> {
             if self.failing_writes.contains(table_path) {
                 return Err(WriterError::ConnectionNotInitialized);
             }
@@ -386,9 +394,13 @@ mod tests {
                 .push(TableWrite {
                     table_path: table_path.clone(),
                     has_primary_key: table_descriptor.has_primary_key(),
+                    row_operations,
                     rows,
                 });
-            Ok(rows as u64)
+            Ok(Stat {
+                errors: self.skipped_rows_per_write,
+                written: rows as u64 - self.skipped_rows_per_write,
+            })
         }
 
         async fn create_table_if_not_exists(
@@ -901,6 +913,26 @@ mod tests {
     }
 
     #[test]
+    fn given_rows_skipped_by_writer_when_routing_should_count_them_as_errors() {
+        let router = MultiTableRouter::new(1, &auto_create_config());
+        let writer = RecordingWriter {
+            skipped_rows_per_write: 1,
+            ..RecordingWriter::default()
+        };
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(1, r#"{"table":"fluss.orders","id":1}"#),
+                json_message(2, r#"{"table":"fluss.orders","id":2}"#),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (1, 1));
+        assert!(last_error.is_none());
+    }
+
+    #[test]
     fn given_primary_key_table_when_routing_should_choose_upsert_operation() {
         let config = ResolvedFlussSinkConfig {
             tables: HashMap::from([(
@@ -917,7 +949,10 @@ mod tests {
 
         let RouteOutcome { stat, last_error } = run_async(router.route(
             &writer,
-            vec![json_message(1, r#"{"table":"fluss.orders","id":1}"#)],
+            vec![json_message(
+                1,
+                r#"{"table":"fluss.orders","id":1,"op":"u"}"#,
+            )],
         ));
         let writes = writer
             .writes
@@ -928,6 +963,7 @@ mod tests {
         assert!(last_error.is_none());
         assert_eq!(writes.len(), 1);
         assert!(writes[0].has_primary_key);
+        assert_eq!(writes[0].row_operations, RowOperations::FromColumn);
     }
 
     #[test]
