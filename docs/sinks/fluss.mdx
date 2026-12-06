@@ -53,6 +53,8 @@ verbose_logging = false
 | `bootstrap_servers` | string | `127.0.0.1:9123` | Fluss coordinator address |
 | `dynamic_routing` | bool | `false` | `false` writes to one table. `true` selects a table from each JSON payload |
 | `dynamic_route_field` | string | `table` | JSON string field with `database.table`, for dynamic routing |
+| `allowed_databases` | array | unset | Databases that dynamic routing may write to. Unset allows every database |
+| `max_tables` | usize | `1000` | Maximum number of tables that dynamic routing keeps open |
 | `target_database` | string | `fluss` | Target database, for static routing |
 | `target_table` | string | `iggy_messages` | Target table, for static routing |
 | `auto_create_table` | bool | `false` | Create missing tables |
@@ -76,7 +78,9 @@ For an existing table, the sink loads the Fluss schema.
 For a missing table with automatic creation, the sink infers the columns from the first batch for that table.
 The sink does not change the schema of an existing table. For a primary-key table, a `STRING` `op` column with value `"d"` deletes the row. Every other value upserts the row.
 
-The sink takes the table name from the payload and does not restrict it to the tables listed in `tables`. With `auto_create_table = true`, any producer that can write to the stream can make the sink create tables in any existing database. The sink also keeps one writer and one schema in memory for every table it routes to, with no limit. Enable automatic creation only for streams whose producers you trust. With `auto_create_table = false`, the sink writes only to tables that already exist.
+The sink takes the table name from the payload and does not restrict it to the tables listed in `tables`. With `auto_create_table = true`, any producer that can write to the stream can make the sink create tables in any database that `allowed_databases` lists, or in any existing database when it is unset. Set `allowed_databases` when you enable automatic creation. The sink refuses a message for another database, logs a warning, and counts it as an error.
+
+The sink keeps one writer and one schema in memory for every table it routes to. When it already routes to `max_tables` tables, it refuses messages for a new table in the same way and does not create that table. With `auto_create_table = false`, the sink writes only to tables that already exist.
 
 ## Error Handling & Delivery Semantics
 

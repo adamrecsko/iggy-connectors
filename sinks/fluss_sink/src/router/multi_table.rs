@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use arrow::{array::RecordBatch, datatypes::Schema, json::ReaderBuilder};
 use fluss::metadata::TablePath;
@@ -37,6 +40,8 @@ pub(crate) struct MultiTableRouter {
     schema_catalog: SchemaCatalog,
     auto_create_table: bool,
     route_key: String,
+    allowed_databases: Option<HashSet<String>>,
+    max_tables: usize,
 }
 
 impl MultiTableRouter {
@@ -48,6 +53,8 @@ impl MultiTableRouter {
             schema_catalog,
             auto_create_table: config.auto_create_table,
             route_key: config.dynamic_route_field.clone(),
+            allowed_databases: config.allowed_databases.clone(),
+            max_tables: config.max_tables,
         }
     }
 
@@ -57,9 +64,30 @@ impl MultiTableRouter {
         writer: &impl TableWriter,
         messages: &[ConsumedMessage],
     ) -> Result<Arc<SchemaEntry>, Error> {
-        Ok(match self.schema_catalog.get_schema_entry(table) {
-            Some(schema) => schema,
-            None => match self.schema_catalog.load_from_table(table, writer).await? {
+        if let Some(allowed_databases) = &self.allowed_databases
+            && !allowed_databases.contains(table.database())
+        {
+            return Err(Error::DatabaseNotAllowed {
+                table_path: table.to_owned(),
+            });
+        }
+
+        if let Some(schema) = self.schema_catalog.get_schema_entry(table) {
+            return Ok(schema);
+        }
+
+        // The table name comes from the payload, and every routed table keeps a schema and a
+        // writer in memory. Concurrent consumes can pass this check together, so the count can
+        // exceed the limit by the number of topics that resolve a new table at the same time.
+        if self.schema_catalog.len() >= self.max_tables {
+            return Err(Error::TableLimitReached {
+                table_path: table.to_owned(),
+                max_tables: self.max_tables,
+            });
+        }
+
+        Ok(
+            match self.schema_catalog.load_from_table(table, writer).await? {
                 Some(schema) => schema,
                 None if self.auto_create_table => {
                     self.schema_catalog
@@ -73,7 +101,7 @@ impl MultiTableRouter {
                     });
                 }
             },
-        })
+        )
     }
 
     pub(crate) async fn route(
@@ -286,7 +314,7 @@ fn partition_messages_by_route_key(
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         future::Future,
         sync::{
             Mutex,
@@ -694,6 +722,72 @@ mod tests {
         ));
         assert_eq!(writes.len(), 2);
         assert_eq!(writes.iter().map(|write| write.rows).sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn given_database_outside_allowlist_when_routing_should_refuse_it_without_creating_table() {
+        let config = ResolvedFlussSinkConfig {
+            allowed_databases: Some(HashSet::from(["analytics".to_owned()])),
+            ..auto_create_config()
+        };
+        let router = MultiTableRouter::new(1, &config);
+        let writer = RecordingWriter::default();
+        let messages = vec![
+            json_message(1, r#"{"table":"analytics.events","id":1}"#),
+            json_message(2, r#"{"table":"fluss.orders","id":2}"#),
+        ];
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(&writer, messages));
+
+        assert_eq!((stat.written, stat.errors), (1, 1));
+        assert!(matches!(
+            last_error,
+            Some(Error::DatabaseNotAllowed { table_path })
+                if table_path == TablePath::new("fluss", "orders")
+        ));
+        assert_eq!(
+            *writer
+                .created
+                .lock()
+                .expect("created tables lock should not be poisoned"),
+            vec![TablePath::new("analytics", "events")]
+        );
+    }
+
+    #[test]
+    fn given_table_limit_reached_when_routing_should_refuse_new_table_and_keep_known_one() {
+        let config = ResolvedFlussSinkConfig {
+            max_tables: 1,
+            ..auto_create_config()
+        };
+        let router = MultiTableRouter::new(1, &config);
+        let writer = RecordingWriter::default();
+        run_async(router.route(
+            &writer,
+            vec![json_message(1, r#"{"table":"fluss.orders","id":1}"#)],
+        ));
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(2, r#"{"table":"fluss.orders","id":2}"#),
+                json_message(3, r#"{"table":"fluss.events","id":3}"#),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (1, 1));
+        assert!(matches!(
+            last_error,
+            Some(Error::TableLimitReached { table_path, max_tables: 1 })
+                if table_path == TablePath::new("fluss", "events")
+        ));
+        assert_eq!(
+            *writer
+                .created
+                .lock()
+                .expect("created tables lock should not be poisoned"),
+            vec![TablePath::new("fluss", "orders")]
+        );
     }
 
     #[test]

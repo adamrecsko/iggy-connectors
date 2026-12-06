@@ -68,6 +68,15 @@ pub(crate) enum Error {
         table_path: TablePath,
         reason: String,
     },
+    #[error("Table [{table_path}] is in a database that allowed_databases does not list")]
+    DatabaseNotAllowed { table_path: TablePath },
+    #[error(
+        "Table [{table_path}] is refused because the sink already routes to max_tables = {max_tables} tables"
+    )]
+    TableLimitReached {
+        table_path: TablePath,
+        max_tables: usize,
+    },
 }
 
 impl From<writer::WriterError> for Error {
@@ -99,7 +108,9 @@ impl From<Error> for ConnectorError {
             | Error::FailedToResolveSchema { .. } => Self::SchemaMismatch(message),
             Error::ExtractStringField { .. }
             | Error::FailedToExtractTablePath { .. }
-            | Error::FailedToAddToRecordBatch { .. } => Self::InvalidRecordValue(message),
+            | Error::FailedToAddToRecordBatch { .. }
+            | Error::DatabaseNotAllowed { .. } => Self::InvalidRecordValue(message),
+            Error::TableLimitReached { .. } => Self::InvalidConfigValue(message),
         }
     }
 }
@@ -184,6 +195,25 @@ mod tests {
                 ConnectorError::SchemaMismatch(_)
             ));
         }
+    }
+
+    #[test]
+    fn given_table_outside_limits_when_routed_should_return_permanent_errors() {
+        let table_path = TablePath::new("fluss", "orders");
+
+        assert!(matches!(
+            ConnectorError::from(Error::DatabaseNotAllowed {
+                table_path: table_path.clone(),
+            }),
+            ConnectorError::InvalidRecordValue(_)
+        ));
+        assert!(matches!(
+            ConnectorError::from(Error::TableLimitReached {
+                table_path,
+                max_tables: 1,
+            }),
+            ConnectorError::InvalidConfigValue(_)
+        ));
     }
 
     #[test]
