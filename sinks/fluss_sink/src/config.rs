@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use fluss::{
     config::{Config as FlussConfig, NoKeyAssigner},
@@ -39,6 +42,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_TARGET_DATABASE: &str = "fluss";
 const DEFAULT_TARGET_TABLE: &str = "iggy_messages";
 const DEFAULT_DYNAMIC_ROUTE_FIELD: &str = "table";
+const DEFAULT_MAX_TABLES: usize = 1000;
 const DEFAULT_AUTO_CREATE_TABLE: bool = false;
 const DEFAULT_INCLUDE_METADATA: bool = true;
 const DEFAULT_INCLUDE_CHECKSUM: bool = true;
@@ -73,6 +77,8 @@ pub struct FlussSinkConfig {
     pub payload_format: Option<PayloadFormat>,
     pub dynamic_routing: Option<bool>,
     pub dynamic_route_field: Option<String>,
+    pub allowed_databases: Option<Vec<String>>,
+    pub max_tables: Option<usize>,
     pub tables: Option<HashMap<String, TableConfig>>,
     pub verbose_logging: Option<bool>,
 }
@@ -133,6 +139,9 @@ pub(crate) struct ResolvedFlussSinkConfig {
     pub(crate) payload_format: PayloadFormat,
     pub(crate) dynamic_routing: bool,
     pub(crate) dynamic_route_field: String,
+    /// `None` allows every database.
+    pub(crate) allowed_databases: Option<HashSet<String>>,
+    pub(crate) max_tables: usize,
     pub(crate) tables: HashMap<String, TableConfig>,
     pub(crate) verbose_logging: bool,
 }
@@ -155,6 +164,8 @@ impl Default for ResolvedFlussSinkConfig {
             payload_format: PayloadFormat::default(),
             dynamic_routing: false,
             dynamic_route_field: DEFAULT_DYNAMIC_ROUTE_FIELD.to_owned(),
+            allowed_databases: None,
+            max_tables: DEFAULT_MAX_TABLES,
             tables: HashMap::new(),
             verbose_logging: false,
         }
@@ -242,6 +253,10 @@ impl From<FlussSinkConfig> for ResolvedFlussSinkConfig {
             dynamic_route_field: config
                 .dynamic_route_field
                 .unwrap_or(defaults.dynamic_route_field),
+            allowed_databases: config
+                .allowed_databases
+                .map(|databases| databases.into_iter().collect()),
+            max_tables: config.max_tables.unwrap_or(defaults.max_tables),
             tables: config.tables.unwrap_or(defaults.tables),
             verbose_logging: config.verbose_logging.unwrap_or(defaults.verbose_logging),
         }
@@ -271,13 +286,16 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, time::Duration};
+    use std::{
+        collections::{HashMap, HashSet},
+        time::Duration,
+    };
 
     use fluss::config::Config as FlussConfig;
     use serde_json::json;
 
     use super::{
-        DEFAULT_FLUSS_WRITER_RETRIES, DEFAULT_REQUEST_TIMEOUT_MS,
+        DEFAULT_FLUSS_WRITER_RETRIES, DEFAULT_MAX_TABLES, DEFAULT_REQUEST_TIMEOUT_MS,
         DEFAULT_WRITER_BUFFER_WAIT_TIMEOUT_MS, FlussSinkConfig, PayloadFormat,
         ResolvedFlussSinkConfig, TableConfig,
     };
@@ -476,5 +494,29 @@ mod tests {
         assert_eq!(default_config.dynamic_route_field, "table");
         assert!(config.dynamic_routing);
         assert_eq!(config.dynamic_route_field, "destination");
+    }
+
+    #[test]
+    fn given_no_table_limits_when_resolving_should_allow_every_database_and_cap_tables() {
+        let config = ResolvedFlussSinkConfig::from(FlussSinkConfig::default());
+
+        assert_eq!(config.allowed_databases, None);
+        assert_eq!(config.max_tables, DEFAULT_MAX_TABLES);
+    }
+
+    #[test]
+    fn given_table_limits_when_resolving_should_preserve_values() {
+        let config: FlussSinkConfig = serde_json::from_value(json!({
+            "allowed_databases": ["analytics", "audit"],
+            "max_tables": 5
+        }))
+        .expect("Table limits should deserialize");
+        let config = ResolvedFlussSinkConfig::from(config);
+
+        assert_eq!(
+            config.allowed_databases,
+            Some(HashSet::from(["analytics".to_owned(), "audit".to_owned()]))
+        );
+        assert_eq!(config.max_tables, 5);
     }
 }
