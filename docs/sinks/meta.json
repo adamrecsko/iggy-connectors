@@ -15,6 +15,7 @@
     "questdb",
     "quickwit",
     "s3",
+    "sqlite",
     "stdout",
     "surrealdb",
     "bigquery",
