@@ -59,6 +59,8 @@ Sinks can keep in-memory state, but the runtime does not persist it. Their consu
 
 The `retry` module ships helpers for connectors talking to flaky external systems: a `CircuitBreaker`, an `HttpRetryMiddleware` for `reqwest`-based clients, and a `build_retry_client` factory that wraps a reqwest client with the retry middleware (the circuit breaker is wired separately).
 
+A connector that retries in its own loop uses `retry_async`, or `retry_async_with_retry_after` when its errors carry a server's `Retry-After`. A loop written by hand reads the header with `requested_retry_after`, or with `parse_retry_after` on a client other than `reqwest`, and turns it into the wait with `retry_after_delay`. These honor an integer-seconds `Retry-After` up to a cap: `policy.max_delay` for `retry_async_with_retry_after`, and the `cap` a loop passes to `retry_after_delay`, normally its own maximum delay. The header can lengthen a shorter backoff but never shortens it, and never extends the wait past the cap, so the connector's maximum delay, not a fixed hour, bounds each wait. The cap is per wait, not per loop, so a loop waits at most its maximum delay per retry, plus the time each attempt takes. Where a connector exposes its maximum delay as a setting, raising it honors longer server windows, but it also raises the cap on the computed backoff. `HttpRetryMiddleware` keeps its own one-hour cap. `retry_async` ignores the header.
+
 ## Transforms
 
 Last but not least, the different `transforms` are available, to transform (add, update, delete etc.) the particular fields of the data being processed via external configuration. It's as simple as adding a new transform to the `transforms` section of the particular connector configuration file:

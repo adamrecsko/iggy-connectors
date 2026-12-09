@@ -115,6 +115,12 @@ The module documentation in `sdk/src/headers.rs` has the full naming table.
 
 `HttpRetryMiddleware` reads a server's `Retry-After` header on every status it retries, which is 429 and any 5xx. The header can lengthen the computed backoff but never shorten it, so a zero or a short value keeps the backoff. `max_delay` bounds only the computed backoff. The header has its own one-hour ceiling, and a value past it is drawn from the jitter window just below it. Only the integer-seconds form is read, so an HTTP-date or unparsable value falls back to the computed backoff.
 
+A connector with its own retry loop honors the header with `retry_async_with_retry_after`, given a function that returns the delay its error recorded, or, in a loop written by hand, with `requested_retry_after` and `retry_after_delay`.
+A loop on another HTTP client, such as `rust-s3`, reads the header value itself and parses it with `parse_retry_after`.
+`retry_async_with_retry_after` caps the header at `policy.max_delay`, and `retry_after_delay` at the `cap` it is given, which a loop sets to its own maximum delay. The header never extends a wait past that cap, so the connector's maximum delay, not a fixed hour, bounds each wait in `consume()`, a poll, or a stop.
+The cap is per wait, not per loop, so a loop waits at most its maximum delay per retry, plus the time each attempt takes.
+A header that asks for less than the cap is waited out in full. Where a connector exposes its maximum delay as a setting, raising it honors longer server windows, but it also raises the cap on the computed backoff. `retry_async` ignores the header.
+
 Two symbols were removed and one field changed meaning, each in a way that breaks out-of-tree plugins, so those plugins must be rebuilt against the current source:
 
 | Removed | Replacement |

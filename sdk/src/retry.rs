@@ -25,13 +25,16 @@
 //! - [`check_connectivity`] — single health-check probe (GET /health)
 //! - [`check_connectivity_with_retry`] — startup probe with exponential backoff
 //! - [`retry_async`] — generic retry loop for fallible async operations
-//! - [`RetryFailure`] — terminal outcome of [`retry_async`], with attempt count
-//! - [`RetryPolicy`] — attempt budget and backoff bounds for [`retry_async`]
+//! - [`retry_async_with_retry_after`] — [`retry_async`] that honors `Retry-After`
+//! - [`RetryFailure`] — terminal outcome of both retry loops, with attempt count
+//! - [`RetryPolicy`] — attempt budget and backoff bounds for both retry loops
 //! - [`is_transient_status`] — transient HTTP status predicate
 //! - [`parse_duration`] — humantime duration parsing with fallback
 //! - [`exponential_backoff`] — capped exponential backoff
 //! - [`retry_backoff`] — jittered backoff for a 1-based retry number
 //! - [`parse_retry_after`] — HTTP `Retry-After` header parsing
+//! - [`requested_retry_after`] — the delay a response's `Retry-After` asks for
+//! - [`retry_after_delay`] — the wait for a retry that carried `Retry-After`
 
 use anyhow::anyhow;
 use http::Extensions;
@@ -182,7 +185,7 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 // Generic retry loop
 // ---------------------------------------------------------------------------
 
-/// Parameters for [`retry_async`].
+/// Parameters for [`retry_async`] and [`retry_async_with_retry_after`].
 ///
 /// `max_attempts` is a *total attempt count*, not a count of extra retries:
 /// `1` runs the operation once and never retries, `3` allows two retries. `0`
@@ -233,7 +236,7 @@ pub fn retry_backoff(base_delay: Duration, retry: u32, max_delay: Duration) -> D
     Duration::from_nanos(rand::rng().random_range(low..=high))
 }
 
-/// Why [`retry_async`] stopped.
+/// Why [`retry_async`] or [`retry_async_with_retry_after`] stopped.
 ///
 /// Carries the attempt count so a caller can write its own terminal log: the
 /// helper owns the per-retry line, giving up is the caller's to report.
@@ -294,14 +297,43 @@ impl<E: fmt::Display> fmt::Display for RetryFailure<E> {
 /// [`RetryFailure`] carries the attempt count and which condition ended the
 /// loop, so a caller logs the terminal failure at the level and wording that
 /// suit it. The error itself is returned unchanged.
+///
+/// It always waits the computed backoff and never reads a server's
+/// `Retry-After`. Use [`retry_async_with_retry_after`] to honor it.
 pub async fn retry_async<T, E, S, Op, Fut>(
     policy: RetryPolicy,
     context: &str,
     should_retry: S,
+    operation: Op,
+) -> Result<T, RetryFailure<E>>
+where
+    S: Fn(&E) -> bool,
+    Op: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    E: fmt::Display,
+{
+    retry_async_with_retry_after(policy, context, should_retry, |_| None, operation).await
+}
+
+/// [`retry_async`] for errors that can carry a server's `Retry-After`.
+///
+/// `retry_after` returns the delay the failed response asked for, usually read
+/// with [`requested_retry_after`] when the error was built. The wait is then
+/// [`retry_after_delay`] over the computed backoff, capped at
+/// `policy.max_delay`. `None` keeps the computed backoff.
+///
+/// The cap is per wait, so the loop waits at most `max_delay` per retry, plus
+/// the time each attempt takes.
+pub async fn retry_async_with_retry_after<T, E, S, R, Op, Fut>(
+    policy: RetryPolicy,
+    context: &str,
+    should_retry: S,
+    retry_after: R,
     mut operation: Op,
 ) -> Result<T, RetryFailure<E>>
 where
     S: Fn(&E) -> bool,
+    R: Fn(&E) -> Option<Duration>,
     Op: FnMut() -> Fut,
     Fut: Future<Output = Result<T, E>>,
     E: fmt::Display,
@@ -334,10 +366,13 @@ where
             });
         }
 
-        let delay = policy.backoff(attempt);
+        let backoff = policy.backoff(attempt);
+        let requested = retry_after(&error);
+        let delay = retry_after_delay(requested, backoff, policy.max_delay);
         warn!(
-            "{context} failed on attempt {attempt}/{max_attempts}: {error}. \
-             Retrying in {delay:?}..."
+            "{context} failed on attempt {attempt}/{max_attempts}: {error}.{} \
+             Retrying in {delay:?}...",
+            CapNote::new(requested, policy.max_delay)
         );
         tokio::time::sleep(delay).await;
     }
@@ -353,35 +388,73 @@ pub fn is_transient_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
-/// Ceiling on a server-supplied `Retry-After`, separate from and much larger
-/// than `max_delay`, which bounds only the backoff we compute ourselves. It
-/// guards against an absurd value rather than tuning a real rate-limit window.
+/// Cap on a `Retry-After` in [`HttpRetryMiddleware`], separate from and much
+/// larger than its `max_delay`, which bounds only the backoff we compute
+/// ourselves. It guards against an absurd value rather than tuning a real
+/// rate-limit window. [`retry_async_with_retry_after`] caps the header at
+/// `max_delay` instead.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// Read the delay a response's `Retry-After` header asks for, before any cap.
 ///
 /// Returns `None` when the header is absent, unreadable, or in the HTTP-date
-/// form that [`parse_retry_after`] does not accept.
-fn requested_retry_after(headers: &HeaderMap) -> Option<Duration> {
+/// form that [`parse_retry_after`] does not accept. [`retry_after_delay`] turns
+/// it into the wait.
+pub fn requested_retry_after(headers: &HeaderMap) -> Option<Duration> {
     headers
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_retry_after)
 }
 
-/// The wait before a retry whose response carried `Retry-After`.
+/// The wait before a retry, given the computed `backoff` and the delay the
+/// failed response asked for in `Retry-After`, if any.
 ///
-/// The header can only lengthen the computed `backoff`, never shorten it, so a
+/// The header can only lengthen the backoff, never shorten it, so a
 /// `Retry-After: 0` or a short window keeps the backoff the operator configured.
-/// A value past `ceiling` is drawn from the jitter window below it instead of
-/// landing on it, so instances throttled together do not retry in lockstep.
-fn retry_after_delay(requested: Duration, backoff: Duration, ceiling: Duration) -> Duration {
-    let honored = if requested > ceiling {
-        retry_backoff(ceiling, 1, ceiling)
-    } else {
-        requested
-    };
-    honored.max(backoff)
+/// It is honored up to `cap`, which a connector's own loop sets to its
+/// `max_delay`. A value past `cap` is drawn from the jitter window below it, so instances
+/// throttled together do not retry in lockstep.
+pub fn retry_after_delay(
+    requested: Option<Duration>,
+    backoff: Duration,
+    cap: Duration,
+) -> Duration {
+    requested.map_or(backoff, |requested| {
+        let honored = if requested > cap {
+            retry_backoff(cap, 1, cap)
+        } else {
+            requested
+        };
+        honored.max(backoff)
+    })
+}
+
+/// Tells the retry warning that a `Retry-After` went past its cap, so the
+/// logged delay does not look like a bug. Writes nothing for a header within
+/// the cap or no header at all.
+struct CapNote {
+    requested: Option<Duration>,
+    cap: Duration,
+}
+
+impl CapNote {
+    fn new(requested: Option<Duration>, cap: Duration) -> Self {
+        Self { requested, cap }
+    }
+}
+
+impl fmt::Display for CapNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.requested.filter(|requested| *requested > self.cap) {
+            Some(requested) => write!(
+                f,
+                " Retry-After asked for {requested:?}, past the {:?} ceiling.",
+                self.cap
+            ),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Per-request retry middleware for HTTP connectors.
@@ -457,26 +530,17 @@ impl Middleware for HttpRetryMiddleware {
                     if is_transient_status(status) && attempts < self.policy.max_attempts {
                         let backoff = self.policy.backoff(attempts);
                         let requested = requested_retry_after(response.headers());
-                        let delay = requested.map_or(backoff, |requested| {
-                            retry_after_delay(requested, backoff, MAX_RETRY_AFTER)
-                        });
+                        let delay = retry_after_delay(requested, backoff, MAX_RETRY_AFTER);
                         // Consume the error body for logging, then retry.
                         let body_text = response.text().await.unwrap_or_default();
-                        match requested.filter(|requested| *requested > MAX_RETRY_AFTER) {
-                            Some(requested) => warn!(
-                                "{} transient error {status} \
-                                 (attempt {attempts}/{}): {body_text}. \
-                                 Retry-After asked for {requested:?}, past the \
-                                 {MAX_RETRY_AFTER:?} ceiling. Retrying in {delay:?}...",
-                                self.log_prefix, self.policy.max_attempts
-                            ),
-                            None => warn!(
-                                "{} transient error {status} \
-                                 (attempt {attempts}/{}): {body_text}. \
-                                 Retrying in {delay:?}...",
-                                self.log_prefix, self.policy.max_attempts
-                            ),
-                        }
+                        warn!(
+                            "{} transient error {status} \
+                             (attempt {attempts}/{}): {body_text}.{} \
+                             Retrying in {delay:?}...",
+                            self.log_prefix,
+                            self.policy.max_attempts,
+                            CapNote::new(requested, MAX_RETRY_AFTER)
+                        );
                         tokio::time::sleep(delay).await;
                         current_req = match next_req {
                             Some(r) => r,
@@ -891,7 +955,7 @@ mod tests {
         let delays: Vec<Duration> = (0..100)
             .map(|_| {
                 retry_after_delay(
-                    Duration::from_secs(86400),
+                    Some(Duration::from_secs(86400)),
                     Duration::from_millis(10),
                     ceiling,
                 )
@@ -911,12 +975,131 @@ mod tests {
     }
 
     #[test]
+    fn given_no_retry_after_should_keep_the_backoff() {
+        let backoff = Duration::from_secs(5);
+        assert_eq!(retry_after_delay(None, backoff, MAX_RETRY_AFTER), backoff);
+    }
+
+    #[test]
+    fn given_a_retry_after_past_its_cap_should_note_it_in_the_warning() {
+        assert_eq!(
+            CapNote::new(Some(Duration::from_secs(30)), Duration::from_secs(5)).to_string(),
+            " Retry-After asked for 30s, past the 5s ceiling."
+        );
+    }
+
+    #[test]
+    fn given_a_retry_after_within_its_cap_or_none_should_add_no_note() {
+        let cap = Duration::from_secs(5);
+        assert_eq!(CapNote::new(Some(cap), cap).to_string(), "");
+        assert_eq!(CapNote::new(None, cap).to_string(), "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_retry_after_within_max_delay_should_wait_the_requested_delay() {
+        let requested = (BASE + MAX) / 2;
+        let calls = Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result = retry_async_with_retry_after(
+            policy(2),
+            "test",
+            should_retry,
+            |_| Some(requested),
+            failing_times(&calls, 1, TestError::Transient),
+        )
+        .await;
+
+        assert_eq!(result.map_err(RetryFailure::into_error), Ok(2));
+        assert_eq!(
+            started.elapsed(),
+            requested,
+            "a Retry-After within max_delay must outrank the computed backoff"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_retry_after_equal_to_max_delay_should_wait_the_full_max_delay() {
+        let calls = Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result = retry_async_with_retry_after(
+            policy(2),
+            "test",
+            should_retry,
+            |_| Some(MAX),
+            failing_times(&calls, 1, TestError::Transient),
+        )
+        .await;
+
+        assert_eq!(result.map_err(RetryFailure::into_error), Ok(2));
+        assert_eq!(
+            started.elapsed(),
+            MAX,
+            "a Retry-After at max_delay is within the cap and must not retry early"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_retry_after_past_max_delay_should_wait_at_most_max_delay() {
+        let calls = Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result = retry_async_with_retry_after(
+            policy(2),
+            "test",
+            should_retry,
+            |_| Some(MAX * 3),
+            failing_times(&calls, 1, TestError::Transient),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(result.map_err(RetryFailure::into_error), Ok(2));
+        assert!(
+            elapsed >= MAX.mul_f64(JITTER_LOW) && elapsed <= MAX,
+            "max_delay must cap the header, waited {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn given_a_retry_after_shorter_than_the_backoff_should_wait_the_backoff() {
+        let calls = Cell::new(0);
+        let started = tokio::time::Instant::now();
+        let result = retry_async_with_retry_after(
+            policy(2),
+            "test",
+            should_retry,
+            |_| Some(Duration::ZERO),
+            failing_times(&calls, 1, TestError::Transient),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(result.map_err(RetryFailure::into_error), Ok(2));
+        assert!(
+            elapsed >= BASE.mul_f64(JITTER_LOW) && elapsed <= BASE.mul_f64(JITTER_HIGH),
+            "a zero Retry-After must not shorten the backoff, waited {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn given_a_cap_at_or_below_the_backoff_should_keep_the_backoff() {
+        let backoff = Duration::from_secs(5);
+
+        for cap in [backoff, Duration::from_secs(1), Duration::ZERO] {
+            assert_eq!(
+                retry_after_delay(Some(Duration::from_secs(30)), backoff, cap),
+                backoff,
+                "a {cap:?} cap must not shorten the computed backoff"
+            );
+        }
+    }
+
+    #[test]
     fn given_a_retry_after_shorter_than_the_backoff_should_keep_the_backoff() {
         let backoff = Duration::from_secs(5);
 
         for requested in [Duration::ZERO, Duration::from_secs(1)] {
             assert_eq!(
-                retry_after_delay(requested, backoff, MAX_RETRY_AFTER),
+                retry_after_delay(Some(requested), backoff, MAX_RETRY_AFTER),
                 backoff,
                 "a {requested:?} header must not shorten the computed backoff"
             );
