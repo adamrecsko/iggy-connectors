@@ -17,16 +17,17 @@
 
 use super::TEST_MESSAGE_COUNT;
 use crate::fixtures::{
-    RedshiftSinkFixture, RedshiftSinkJsonFixture, RedshiftSinkNoArchiveFixture,
-    RedshiftSinkVarbyteFixture,
+    RedshiftSinkCaseSensitiveFixture, RedshiftSinkDefaultSchemaFixture, RedshiftSinkFixture,
+    RedshiftSinkFoldedFixture, RedshiftSinkIdentifierFixture, RedshiftSinkJsonFixture,
+    RedshiftSinkNoArchiveFixture, RedshiftSinkVarbyteFixture,
 };
 use bytes::Bytes;
 use iggy::prelude::{IggyMessage, Partitioning};
 use iggy_common::Identifier;
 use iggy_common::MessageClient;
-use iggy_connector_sdk::api::SinkInfoResponse;
+use iggy_connector_sdk::{Error, Sink, api::SinkInfoResponse};
 use iggy_connector_testing::{TestMessage, create_test_messages};
-use integration::harness::seeds;
+use integration::harness::{TestFixture, seeds};
 use integration::iggy_harness;
 
 use reqwest::Client;
@@ -34,6 +35,303 @@ use reqwest::Client;
 const SINK_TABLE: &str = "iggy_messages";
 const API_KEY: &str = "test-api-key";
 const REDSHIFT_SINK_KEY: &str = "redshift";
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/redshift/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn quoted_table_without_target_schema_uses_non_public_search_path(
+    harness: &TestHarness,
+    fixture: RedshiftSinkDefaultSchemaFixture,
+) {
+    assert_identifier_ingestion(harness, &fixture).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/redshift/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn folded_names_outside_search_path_store_messages(
+    harness: &TestHarness,
+    fixture: RedshiftSinkFoldedFixture,
+) {
+    assert_identifier_ingestion(harness, &fixture).await;
+}
+
+#[iggy_harness(
+    server(connectors_runtime(config_path = "tests/redshift/sink.toml")),
+    seed = seeds::connector_stream
+)]
+async fn case_sensitive_names_outside_search_path_store_messages(
+    harness: &TestHarness,
+    fixture: RedshiftSinkCaseSensitiveFixture,
+) {
+    assert_identifier_ingestion(harness, &fixture).await;
+}
+
+#[tokio::test]
+async fn incomplete_target_in_explicit_schema_rejects_complete_namesake() {
+    assert_missing_columns_not_borrowed::<true>().await;
+}
+
+#[tokio::test]
+async fn incomplete_target_in_default_schema_rejects_complete_namesake() {
+    assert_missing_columns_not_borrowed::<false>().await;
+}
+
+async fn assert_missing_columns_not_borrowed<const EXPLICIT_SCHEMA: bool>() {
+    let fixture = RedshiftSinkIdentifierFixture::<false, EXPLICIT_SCHEMA>::setup()
+        .await
+        .expect("Failed to set up fixture");
+    let postgres = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    let target = fixture.qualified_table(false);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {target} (id VARCHAR(40), created_at VARCHAR)",
+    )))
+    .execute(&postgres)
+    .await
+    .expect("Failed to create incomplete target");
+    sqlx::query("CREATE SCHEMA other_schema")
+        .execute(&postgres)
+        .await
+        .expect("Failed to create namesake schema");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE other_schema.\"{}\" (id VARCHAR(40), payload TEXT, created_at VARCHAR)",
+        fixture.table_name().replace('"', "\"\""),
+    )))
+    .execute(&postgres)
+    .await
+    .expect("Failed to create complete namesake");
+    let schema = EXPLICIT_SCHEMA.then(|| fixture.schema_name());
+    let mut sink = fixture.create_sink(schema, fixture.table_name());
+
+    let result = sink.open().await;
+    sink.close().await.expect("Failed to close sink");
+    match result {
+        Err(Error::InitError(message)) => assert!(
+            message.contains(&format!("{target}: missing column 'payload'")),
+            "Expected missing payload error, got: {message}"
+        ),
+        other => panic!("Expected missing payload error, got: {other:?}"),
+    }
+
+    // Repair only the target. A valid target must open with the same namesake present.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {target} ADD COLUMN payload TEXT",
+    )))
+    .execute(&postgres)
+    .await
+    .expect("Failed to repair target");
+    sink.open().await.expect("Repaired target must open");
+    sink.close().await.expect("Failed to close repaired sink");
+}
+
+#[tokio::test]
+async fn trailing_space_table_names_cannot_supply_missing_columns() {
+    assert_trailing_space_names_not_borrowed(false, false).await;
+}
+
+#[tokio::test]
+async fn trailing_space_schema_names_cannot_supply_missing_columns() {
+    assert_trailing_space_names_not_borrowed(true, false).await;
+}
+
+#[tokio::test]
+async fn incomplete_staging_table_rejects_trailing_space_namesake() {
+    assert_trailing_space_names_not_borrowed(false, true).await;
+}
+
+#[tokio::test]
+async fn incomplete_staging_table_in_trailing_space_schema_rejects_namesake() {
+    assert_trailing_space_names_not_borrowed(true, true).await;
+}
+
+async fn assert_trailing_space_names_not_borrowed(vary_schema: bool, staging: bool) {
+    let fixture = RedshiftSinkFixture::setup()
+        .await
+        .expect("Failed to set up fixture");
+    let postgres = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    for schema in ["data", "data "] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&postgres)
+            .await
+            .expect("Failed to create schema");
+    }
+    // Test both directions: the incomplete target can have the shorter or longer name.
+    for target_has_space in [false, true] {
+        let suffix = if target_has_space { " " } else { "" };
+        let other_suffix = if target_has_space { "" } else { " " };
+        let schema = format!("data{}", if vary_schema { suffix } else { "" });
+        let other_schema = format!("data{}", if vary_schema { other_suffix } else { "" });
+        let table = format!("events{}", if vary_schema { "" } else { suffix });
+        let other_table = format!("events{}", if vary_schema { "" } else { other_suffix });
+        let prefix = if staging { "staging_" } else { "" };
+        let target = format!("\"{schema}\".\"{prefix}{table}\"");
+        let namesake = format!("\"{other_schema}\".\"{prefix}{other_table}\"");
+        for (relation, columns) in [
+            (&target, "id VARCHAR(40), created_at VARCHAR"),
+            (
+                &namesake,
+                "id VARCHAR(40), created_at VARCHAR, payload TEXT",
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TABLE {relation} ({columns})"
+            )))
+            .execute(&postgres)
+            .await
+            .expect("Failed to create catalog collision");
+        }
+        let mut sink = fixture.create_sink(Some(&schema), &table);
+        let result = sink.open().await;
+        sink.close().await.expect("Failed to close sink");
+        assert!(
+            matches!(result, Err(Error::InitError(ref message))
+            if message.contains(&format!("{target}: missing column 'payload'"))),
+            "Expected the target's missing payload error, got: {result:?}"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {target} ADD COLUMN payload TEXT"
+        )))
+        .execute(&postgres)
+        .await
+        .expect("Failed to repair target");
+        sink.open()
+            .await
+            .expect("Repaired target must open with trailing-space namesake present");
+        sink.close().await.expect("Failed to close repaired sink");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TABLE {target}, {namesake}"
+        )))
+        .execute(&postgres)
+        .await
+        .expect("Failed to remove collision tables");
+    }
+}
+
+#[tokio::test]
+async fn oversized_identifiers_fail_before_creating_tables() {
+    let fixture = RedshiftSinkFixture::setup()
+        .await
+        .expect("Failed to set up fixture");
+    let postgres = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    for (schema, table, kind) in [
+        ("public".to_string(), "a".repeat(120), "Table"),
+        ("a".repeat(128), "events".to_string(), "Schema"),
+    ] {
+        let mut sink = fixture.create_sink(Some(&schema), &table);
+        let result = sink.open().await;
+        sink.close().await.expect("Failed to close sink");
+        assert!(
+            matches!(result, Err(Error::InitError(ref message))
+            if message.contains(&format!("{kind} name exceeds Redshift's 127-byte limit"))),
+            "Expected length validation before DDL, got: {result:?}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public'",
+    )
+    .fetch_one(&postgres)
+    .await
+    .expect("Failed to inspect tables");
+    assert_eq!(
+        count, 0,
+        "Rejected names must not leave target or staging tables behind"
+    );
+}
+
+#[tokio::test]
+async fn missing_current_schema_without_target_schema_fails_startup() {
+    let fixture = RedshiftSinkFixture::setup()
+        .await
+        .expect("Failed to set up fixture");
+    let postgres = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    // The mock opens its backend connection later, so it inherits this search path.
+    sqlx::query("ALTER ROLE postgres SET search_path TO nonexistent_schema")
+        .execute(&postgres)
+        .await
+        .expect("Failed to configure an empty schema search path");
+    let mut sink = fixture.create_sink(None, "messages");
+
+    let result = sink.open().await;
+    sink.close().await.expect("Failed to close sink");
+
+    assert!(matches!(
+        result,
+        Err(Error::InitError(message))
+            if message == "No current schema is available, set target_schema"
+    ));
+}
+
+async fn assert_identifier_ingestion<const CASE_SENSITIVE: bool, const EXPLICIT_SCHEMA: bool>(
+    harness: &integration::harness::TestHarness,
+    fixture: &RedshiftSinkIdentifierFixture<CASE_SENSITIVE, EXPLICIT_SCHEMA>,
+) {
+    let client = harness
+        .root_client()
+        .await
+        .expect("Failed to create Iggy client");
+    let pool = fixture
+        .target_pool()
+        .await
+        .expect("Failed to connect to PostgreSQL");
+    let stream: Identifier = seeds::names::STREAM.try_into().expect("Invalid stream");
+    let topic: Identifier = seeds::names::TOPIC.try_into().expect("Invalid topic");
+    let payload = serde_json::json!({"message": "Keep Mixed Case and 'quotes' intact"});
+    let mut messages = vec![
+        IggyMessage::builder()
+            .id(1_u128)
+            .payload(Bytes::from(payload.to_string()))
+            .build()
+            .expect("Failed to build message"),
+    ];
+    client
+        .send_messages(
+            &stream,
+            &topic,
+            &Partitioning::partition_id(0),
+            &mut messages,
+        )
+        .await
+        .expect("Failed to send message");
+    let query = format!("SELECT payload FROM {}", fixture.qualified_table(false));
+    let rows: Vec<(String,)> = fixture
+        .fetch_rows_as(&pool, &query, 1)
+        .await
+        .expect("Message did not reach the configured table");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rows[0].0).expect("Invalid payload"),
+        payload
+    );
+
+    let cleanup_query = format!("SELECT COUNT(*) FROM {}", fixture.qualified_table(true));
+    let mut cleaned = false;
+    for _ in 0..100 {
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(cleanup_query.as_str()))
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to inspect staging table");
+        if count == 0 {
+            cleaned = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(cleaned, "Staging rows were not cleared after ingestion");
+}
 
 type SinkRow = (String, String, String, String, String);
 type SinkRawRow = (String, String, String, String, String);

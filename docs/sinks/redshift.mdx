@@ -11,6 +11,7 @@ Use the [sink runtime setup](/docs/connectors/sinks/sink) and build `iggy_connec
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
+| `target_schema` | Connection's current schema | Existing schema for both target and staging tables |
 | `batch_size` | 100 | Messages buffered per Parquet file and COPY operation |
 | `max_connections` | 5 | Redshift connection pool size |
 | `include_metadata` | `true` | Include stream, topic, partition, offset, timestamp and schema |
@@ -21,7 +22,25 @@ Use the [sink runtime setup](/docs/connectors/sinks/sink) and build `iggy_connec
 | `retry_delay` | One second | Pause between attempts |
 | `archive` | `false` | Retain successfully loaded staging files under the archive prefix |
 
-`aws_access_key_id` and `aws_secret_access_key` supply explicit staging credentials. `s3_endpoint` supports an alternate S3 endpoint. The [complete example configuration](https://github.com/apache/iggy/blob/server-0.10.0/core/connectors/sinks/redshift_sink/config.toml) includes a local staging service setup. Replace its credentials and role before use.
+`aws_access_key_id` and `aws_secret_access_key` supply explicit staging credentials. `s3_endpoint` supports an alternate S3 endpoint. The [complete example configuration](https://github.com/apache/iggy-connectors/blob/master/sinks/redshift_sink/config.toml) includes a local staging service setup. Replace its credentials and role before use.
+
+## Schema and table names
+
+Set `target_schema` to select an existing schema, including one outside the connection's search path. If you omit it, the sink uses `current_schema()` at startup. Startup fails if neither an explicit schema nor a current schema is available.
+
+```toml
+[plugin_config]
+target_schema = "analytics"
+target_table = "iggy_messages"
+```
+
+Supply each name separately, without SQL quotation marks. `target_table` is one identifier, not a `schema.table` expression. The sink quotes each component and writes to `"analytics"."iggy_messages"`, with staging in `"analytics"."staging_iggy_messages"`. Catalog lookups match both names and their byte lengths, so a namesake in another schema or a name differing only by trailing spaces cannot satisfy schema validation.
+
+Both names must be nonempty and contain no NUL characters. Spaces, including leading and trailing spaces, are preserved. Redshift folds ASCII letters to lowercase when `enable_case_sensitive_identifier` is off and preserves case when it is on.
+
+Schema names can contain at most 127 UTF-8 bytes. Target table names can contain at most 119 UTF-8 bytes, leaving eight bytes for the `staging_` prefix within Redshift's 127-byte identifier limit. The sink checks both names before creating either table. These limits apply to raw names, before SQL quoting.
+
+The local configuration provider interprets environment overrides such as `123` or `true` as a number or boolean. For a schema with one of these names, use a quoted TOML string such as `target_schema = "123"` or `target_schema = "true"` and leave its `IGGY_CONNECTORS_SINK_<KEY>_PLUGIN_CONFIG_TARGET_SCHEMA` environment override unset (`<KEY>` is the uppercase connector key).
 
 ## Payloads and delivery
 

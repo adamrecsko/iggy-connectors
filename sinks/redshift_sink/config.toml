@@ -32,6 +32,8 @@ consumer_group = "redshift_sink"
 
 [plugin_config]
 connection_string = "postgresql://user:pass@localhost:5439/database"
+# Optional: omit to use current_schema() from the connection search path.
+# target_schema = "public"
 target_table = "iggy_messages"
 batch_size = 100
 max_connections = 10

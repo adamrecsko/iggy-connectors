@@ -24,6 +24,7 @@ use secrecy::{ExposeSecret, SecretString};
 pub struct RedshiftSinkConfig {
     #[serde(serialize_with = "iggy_common::serde_secret::serialize_secret")]
     pub connection_string: SecretString,
+    pub target_schema: Option<String>,
     pub target_table: String,
     pub batch_size: Option<u32>,
     pub max_connections: Option<u32>,
@@ -62,8 +63,17 @@ impl RedshiftSinkConfig {
             errors.push_str("connection_string is empty\n");
         }
 
-        if self.target_table.is_empty() {
-            errors.push_str(", target_table is empty\n");
+        for (field, name) in [
+            ("target_table", Some(self.target_table.as_str())),
+            ("target_schema", self.target_schema.as_deref()),
+        ] {
+            if let Some(name) = name {
+                if name.is_empty() {
+                    errors.push_str(&format!(", {field} is empty\n"));
+                } else if name.contains('\0') {
+                    errors.push_str(&format!(", {field} cannot contain null characters\n"));
+                }
+            }
         }
 
         if self.s3_bucket.is_empty() {
