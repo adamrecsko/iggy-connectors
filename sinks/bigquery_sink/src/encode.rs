@@ -43,7 +43,7 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use arrow::ipc::writer::{
-    CompressionContext, DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message,
+    DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions, write_message,
 };
 use arrow::json::ReaderBuilder;
 use base64::Engine;
@@ -1387,9 +1387,8 @@ fn encode_batch(batch: &RecordBatch) -> Result<Vec<u8>, ArrowError> {
     let options = IpcWriteOptions::default();
     let generator = IpcDataGenerator::default();
     let mut tracker = DictionaryTracker::new(true);
-    let mut compression = CompressionContext::default();
-    let (dictionaries, encoded) =
-        generator.encode(batch, &mut tracker, &options, &mut compression)?;
+    let mut context = IpcWriteContext::default();
+    let (dictionaries, encoded) = generator.encode(batch, &mut tracker, &options, &mut context)?;
     if !dictionaries.is_empty() {
         return Err(ArrowError::IpcError(
             "BigQuery writer schema unexpectedly produced dictionary batches".to_owned(),

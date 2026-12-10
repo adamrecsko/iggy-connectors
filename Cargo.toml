@@ -54,48 +54,48 @@ resolver = "3"
 
 [workspace.dependencies]
 
-ahash = { version = "0.8.12", features = ["serde"] }
-anyhow = "1.0.104"
+ahash = { version = "0.8.17", features = ["serde"] }
+anyhow = "1.0.105"
 apache-avro = "0.23.0"
-arc-swap = "1.9.3"
-arrow = "58.4.1"
-arrow-array = "58.4.1"
-arrow-json = "58.4.1"
-arrow-schema = "58.4.1"
+arc-swap = "1.9.5"
+arrow = "60.2.0"
+# Iceberg 0.11 passes Arrow 58 record batches and schemas across its writer API.
+arrow-array = "58.4.2"
+arrow-json = "58.4.2"
+arrow-schema = "58.4.2"
 assert_cmd = "2.2.2"
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["macros"] }
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 base64 = "0.23.1"
 bigdecimal = "0.4.11"
-blake3 = "1.8.7"
+blake3 = "1.8.9"
 byte-unit = { version = "5.2.6", default-features = false, features = ["serde", "byte", "std"] }
-bytes = "1.12.1"
+bytes = "1.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
-clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
+clap = { version = "4.6.10", features = ["derive", "wrap_help"] }
 # The apache/iggy crates at the core pin. scripts/bump-core-pin.sh moves the
 # pin, and scripts/ci/lib/core-pin.sh reads each entry as one line. The blank
 # line below ends the group, and `cargo sort --grouped` keeps it in place.
 configs = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be" }
 configs_derive = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be" }
-crossfire = "3.1.22"
+crossfire = "3.1.23"
 csv = "1.4.0"
-ctor = "1.0.13"
+ctor = "1.0.14"
 dashmap = "6.2.1"
 deltalake = { version = "1.1.2", features = ["azure", "gcs", "s3"] }
 derive_more = { version = "2.1.1", features = ["full"] }
 dirs = "7.0.0"
 dlopen2 = "0.9.0"
 dotenvy = "0.15.7"
-dtor = "1.0.6"
+dtor = "1.0.7"
 elasticsearch = { version = "9.1.0-alpha.1", features = ["rustls-tls"], default-features = false }
-figlet-rs = "1.0.0"
 figment = { version = "0.10.19", features = ["toml", "env"] }
 flatbuffers = "25.12.19"
-flate2 = "1.1.10"
+flate2 = "1.1.11"
 flume = "0.12.0"
 futures = "0.3.34"
-gcloud-bigquery = { version = "1.8.0", default-features = false, features = [
+gcloud-bigquery = { version = "1.8.1", default-features = false, features = [
     "auth",
     "jwt-rust-crypto",
     "rustls-tls",
@@ -103,7 +103,7 @@ gcloud-bigquery = { version = "1.8.0", default-features = false, features = [
 gcloud-gax = "1.4.1"
 gcloud-googleapis = { version = "1.3.0", features = ["bigquery"] }
 hex = "0.4.3"
-http = "1.5.0"
+http = "1.6.0"
 humantime = "2.4.0"
 iceberg = "0.11.0"
 iceberg-catalog-rest = "0.11.0"
@@ -113,7 +113,7 @@ iggy_common = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d
 iggy_connector_sdk = { path = "sdk", version = "0.6.0" }
 iggy_connector_testing = { path = "testing" }
 integration = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be", default-features = false }
-lapin = "4.12.3"
+lapin = "4.13.0"
 libloading = "0.9.1"
 # Pinned exactly: `metadata::stm::stream`'s keyed stats evictions lean on
 # left-right draining the previous batch's `absorb_second` before the current
@@ -125,7 +125,7 @@ meilisearch-sdk = { version = "0.33.0", default-features = false, features = [
     "jwt_rust_crypto",
 ] }
 mimalloc = "0.1"
-mongodb = { version = "3.9.1", features = ["rustls-tls"] }
+mongodb = { version = "3.10.2", features = ["rustls-tls"] }
 opensearch = { version = "2.4.0", features = ["rustls-tls"], default-features = false }
 opentelemetry = { version = "0.33.1", features = ["trace", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33.1", features = ["log"] }
@@ -146,24 +146,24 @@ opentelemetry_sdk = { version = "0.33.1", features = [
     "experimental_logs_batch_log_processor_with_async_runtime",
     "experimental_trace_batch_span_processor_with_async_runtime",
 ] }
-parquet = "58.4.1"
+parquet = "60.2.0"
 pges-replication = "0.2.1"
 pgvector = { version = "0.4.2", features = ["sqlx", "halfvec"] }
-pgwire = "0.42.1"
-postcard = { version = "1.1.3", features = ["alloc"] }
+pgwire = "0.43.0"
+postcard = { version = "1.2.0", features = ["alloc"] }
 prometheus-client = "0.26.0"
-prost = "0.14.4"
-prost-types = "0.14.4"
+prost = "0.14.6"
+prost-types = "0.14.6"
 protox = "0.10.0"
 protox-parse = "0.10.0"
 questdb-rs = { version = "7.3.0", default-features = false, features = [
     "sync-sender-qwp-ws",
     "tls-webpki-certs",
     "tls-native-certs",
-    "ring-crypto",
+    "aws-lc-crypto",
 ] }
-rand = "0.10.3"
-regex = "1.13.1"
+rand = "0.10.5"
+regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 reqwest-middleware = { version = "0.5.2", features = ["json", "query"] }
 reqwest-retry = "0.9.1"
@@ -173,20 +173,21 @@ rmp-serde = "1.3.1"
 rumqttc-v4 = { package = "rumqttc-v4-next", version = "0.34.0", features = ["url"] }
 rumqttc-v5 = { package = "rumqttc-v5-next", version = "0.34.0", features = ["url"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-rust-s3 = { version = "0.38.0", default-features = false, features = ["tokio-rustls-tls", "tags"] }
-rustls = { version = "0.23.46", features = ["ring"] }
+rust-s3 = { version = "0.39.0", default-features = false, features = ["tokio-rustls-tls", "tags"] }
+rustls = "0.23.48"
 rustls-native-certs = "0.8.5"
 rustls-pemfile = "2.2.0"
-scopedb-client = "0.5.0"
+# ScopeDB 0.7 still reports the row indexes used to recover legacy append rejections.
+scopedb-client = "0.7.0"
 secrecy = { version = "0.10", features = ["serde"] }
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.154"
-serde_with = { version = "3.24.0", features = ["base64", "macros"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
+serde_with = { version = "3.25.0", features = ["base64", "macros"] }
 serde_yaml_ng = "0.10.0"
 serial_test = "4.0.1"
 simd-json = { version = "0.19.0", features = ["serde_impl"] }
 sqlparser = { version = "0.64.0", features = ["visitor"] }
-sqlx = { version = "0.9.0", features = [
+sqlx = { version = "0.9.1", features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
@@ -202,7 +203,7 @@ sqlx = { version = "0.9.0", features = [
 strum = { version = "0.28.0", features = ["derive"] }
 strum_macros = "0.28.0"
 subtle = "2.6.1"
-sysinfo = "0.40.1"
+sysinfo = "0.40.5"
 system_stats = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be" }
 tempfile = "3.27.0"
 testcontainers = { version = "0.28.0", features = ["reusable-containers"] }
@@ -215,9 +216,9 @@ testcontainers-modules = { git = "https://github.com/testcontainers/testcontaine
 thiserror = "2.0.21"
 token-source = "1.0.0"
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-postgres = "0.7.18"
+tokio-postgres = "0.7.19"
 tokio-stream = { version = "0.1.19", features = ["net"] }
-toml = "1.1.8"
+toml = "1.2.3"
 tonic = { version = "0.14.9", default-features = false, features = ["codegen", "router", "server"] }
 tonic-prost = "0.14.9"
 tower-http = { version = "0.7.1", features = ["add-extension", "cors", "trace"] }
@@ -229,10 +230,10 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
     "env-filter",
     "ansi",
 ] }
-url = "2.5.8"
-uuid = { version = "1.29.0", features = ["v4", "v7", "fast-rng", "serde", "zerocopy"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4", "v7", "fast-rng", "serde", "zerocopy"] }
 wiremock = "0.6"
-zstd = "0.14.3"
+zstd = "0.14.5"
 
 [workspace.metadata.cargo-machete]
 ignored = ["ctor", "dtor", "serial_test"]

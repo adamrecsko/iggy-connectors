@@ -31,7 +31,6 @@ use configs::runtime::ConnectorsRuntimeConfig;
 use dlopen2::wrapper::{Container, WrapperApi};
 use dotenvy::dotenv;
 use error::RuntimeError;
-use figlet_rs::FIGlet;
 use iggy::prelude::{Client, IggyClient, IggyConsumer, IggyProducer};
 use iggy_connector_sdk::{
     StreamDecoder, StreamEncoder,
@@ -71,6 +70,14 @@ mod stream;
 mod transform;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const STARTUP_BANNER: &str = concat!(
+    " ___                     ____                            _                 \n",
+    "|_ _|__ _  __ _ _   _   / ___|___  _ __  _ __   ___  ___| |_ ___  _ __ ___ \n",
+    " | |/ _` |/ _` | | | | | |   / _ \\| '_ \\| '_ \\ / _ \\/ __| __/ _ \\| '__/ __|\n",
+    " | | (_| | (_| | |_| | | |__| (_) | | | | | | |  __/ (__| || (_) | |  \\__ \\\n",
+    "|___\\__, |\\__, |\\__, |  \\____\\___/|_| |_|_| |_|\\___|\\___|\\__\\___/|_|  |___/\n",
+    "    |___/ |___/ |___/                                                      \n",
+);
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -161,12 +168,6 @@ pub(crate) struct SinkApi {
     >,
 }
 
-fn print_ascii_art(text: &str) {
-    let standard_font = FIGlet::standard().unwrap();
-    let figure = standard_font.convert(text);
-    println!("{}", figure.unwrap());
-}
-
 fn main() -> Result<(), RuntimeError> {
     let args = Args::parse();
     if args.list_config_env_vars {
@@ -222,7 +223,7 @@ fn print_config_env_vars() -> std::io::Result<()> {
 }
 
 async fn run() -> Result<(), RuntimeError> {
-    print_ascii_art("Iggy Connectors");
+    println!("{STARTUP_BANNER}");
 
     if let Ok(env_path) = std::env::var(CONNECTORS_ENV_PATH_ENV) {
         if dotenvy::from_path(&env_path).is_ok() {

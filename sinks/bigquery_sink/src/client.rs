@@ -352,7 +352,7 @@ fn error_message(body: &[u8]) -> String {
 /// first TLS connection panics, so pick one explicitly. The plugin is its
 /// own shared library, so this only affects its own copy of rustls.
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[cfg(test)]

@@ -39,7 +39,6 @@ use iceberg::{
 };
 use iggy_connector_sdk::retry::RetryPolicy;
 use iggy_connector_sdk::{ConsumedMessage, Error, FlushPartition, Schema, TopicMetadata};
-use parquet::file::properties::WriterProperties;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{self, Display, Formatter};
@@ -281,7 +280,7 @@ async fn write_data_files(
     );
 
     let parquet_writer_builder = ParquetWriterBuilder::new(
-        WriterProperties::default(),
+        Default::default(),
         table.metadata().current_schema().clone(),
     );
 

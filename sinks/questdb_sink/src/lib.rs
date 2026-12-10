@@ -66,24 +66,10 @@ const REJECTED_PAYLOAD_PREVIEW_BYTES: usize = 512;
 /// the condition visible in the runtime's metrics.
 const PENDING_ACK_BATCHES_BEFORE_ESCALATION: u64 = 10;
 
-/// Installs a process-wide rustls crypto provider.
-///
-/// `rustls` picks a provider from crate features only when exactly one of
-/// `ring` and `aws-lc-rs` is linked. This plugin's own dependency graph links
-/// both: `aws-lc-rs` arrives through `iggy_connector_sdk`, `iggy` and
-/// `reqwest`, and `ring` through `questdb-rs`. So `ClientConfig::builder()`
-/// cannot choose and **panics** instead of returning an error, taking down any
-/// `wss://` connection attempt. Installing one up front makes the choice
-/// explicit.
-///
-/// The plugin is a dlopened cdylib with its own copy of `rustls`, so this
-/// install reaches the plugin's slot only and cannot affect the host. Inside
-/// the plugin the slot is still process-wide, and `install_default` refuses a
-/// second install, so the result is ignored. This runs only for a connect
-/// string that needs TLS, so a plain `ws://` sink makes no choice it does not
-/// use.
+/// A plugin can link multiple TLS providers. Select one before QuestDB builds
+/// its client config, preserving any default already installed in this plugin.
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Flush once the encoded buffer reaches this many bytes, independently of
