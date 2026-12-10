@@ -127,14 +127,19 @@ async fn document_without_timestamp_source_keeps_delivering_later_documents(
     harness: &TestHarness,
     fixture: OpenSearchSourcePreCreatedFixture,
 ) {
-    fixture
-        .insert_document(1, "dated_doc", 10)
-        .await
-        .expect("insert dated document");
+    // A dated hit moves the watermark past undated hits that become searchable later.
     fixture
         .insert_document_without_timestamp(2, "undated_doc")
         .await
         .expect("insert undated document");
+    fixture
+        .refresh_index()
+        .await
+        .expect("refresh undated document");
+    fixture
+        .insert_document(1, "dated_doc", 10)
+        .await
+        .expect("insert dated document");
     fixture.refresh_index().await.expect("refresh index");
 
     let client = harness.root_client().await.unwrap();

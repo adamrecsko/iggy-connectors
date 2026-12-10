@@ -76,8 +76,8 @@ clap = { version = "4.6.7", features = ["derive", "wrap_help"] }
 # The apache/iggy crates at the core pin. scripts/bump-core-pin.sh moves the
 # pin, and scripts/ci/lib/core-pin.sh reads each entry as one line. The blank
 # line below ends the group, and `cargo sort --grouped` keeps it in place.
-configs = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f" }
-configs_derive = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f" }
+configs = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be" }
+configs_derive = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be" }
 crossfire = "3.1.22"
 csv = "1.4.0"
 ctor = "1.0.13"
@@ -108,11 +108,11 @@ humantime = "2.4.0"
 iceberg = "0.11.0"
 iceberg-catalog-rest = "0.11.0"
 iceberg-storage-opendal = "0.11.0"
-iggy = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f", version = "0.12.0" }
-iggy_common = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f", version = "0.12.0" }
+iggy = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be", version = "0.12.1-edge.5" }
+iggy_common = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be", version = "0.12.1-edge.5" }
 iggy_connector_sdk = { path = "sdk", version = "0.6.0" }
 iggy_connector_testing = { path = "testing" }
-integration = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f", default-features = false }
+integration = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be", default-features = false }
 lapin = "4.12.3"
 libloading = "0.9.1"
 # Pinned exactly: `metadata::stm::stream`'s keyed stats evictions lean on
@@ -203,10 +203,15 @@ strum = { version = "0.28.0", features = ["derive"] }
 strum_macros = "0.28.0"
 subtle = "2.6.1"
 sysinfo = "0.40.1"
-system_stats = { git = "https://github.com/apache/iggy", rev = "b2be19aefcf7c75d228426a71a8e29f908b1916f" }
+system_stats = { git = "https://github.com/apache/iggy", rev = "77b6839c68f01c79d046a873f534bfe4e51433be" }
 tempfile = "3.27.0"
-testcontainers = { version = "0.27.3", features = ["reusable-containers"] }
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "http_wait"] }
+testcontainers = { version = "0.28.0", features = ["reusable-containers"] }
+# testcontainers-modules 0.15.0 on crates.io needs testcontainers 0.27, and core `integration` needs 0.28.
+# Go back to crates.io when a release supports 0.28.
+testcontainers-modules = { git = "https://github.com/testcontainers/testcontainers-rs-modules-community", rev = "d69e3a09397532accea9d9e907fecc280b1513a8", features = [
+    "postgres",
+    "http_wait",
+] }
 thiserror = "2.0.21"
 token-source = "1.0.0"
 tokio = { version = "1.54.1", features = ["full"] }
