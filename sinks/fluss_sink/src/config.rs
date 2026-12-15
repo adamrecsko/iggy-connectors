@@ -47,6 +47,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_TARGET_DATABASE: &str = "fluss";
 const DEFAULT_TARGET_TABLE: &str = "iggy_messages";
 const DEFAULT_DYNAMIC_ROUTE_FIELD: &str = "table";
+const DEFAULT_OPERATION_COLUMN: &str = "op";
 const DEFAULT_MAX_TABLES: usize = 1000;
 const DEFAULT_AUTO_CREATE_TABLE: bool = false;
 const DEFAULT_INCLUDE_METADATA: bool = true;
@@ -110,6 +111,9 @@ pub struct FlussSinkConfig {
     pub dynamic_routing: Option<bool>,
     /// JSON string field that holds `database.table` when dynamic routing is on.
     pub dynamic_route_field: Option<String>,
+    /// `STRING` column that selects upsert (`"u"`) or delete (`"d"`) per row of a primary-key
+    /// table when dynamic routing is on.
+    pub operation_column: Option<String>,
     /// Databases that dynamic routing may write to. Unset allows every database.
     pub allowed_databases: Option<Vec<String>>,
     /// Maximum number of tables that dynamic routing caches at once.
@@ -193,6 +197,7 @@ pub struct ResolvedFlussSinkConfig {
     pub payload_format: PayloadFormat,
     pub dynamic_routing: bool,
     pub dynamic_route_field: String,
+    pub operation_column: String,
     /// `None` allows every database.
     pub allowed_databases: Option<HashSet<String>>,
     pub max_tables: usize,
@@ -218,6 +223,7 @@ impl Default for ResolvedFlussSinkConfig {
             payload_format: PayloadFormat::default(),
             dynamic_routing: false,
             dynamic_route_field: DEFAULT_DYNAMIC_ROUTE_FIELD.to_owned(),
+            operation_column: DEFAULT_OPERATION_COLUMN.to_owned(),
             allowed_databases: None,
             max_tables: DEFAULT_MAX_TABLES,
             tables: HashMap::new(),
@@ -307,6 +313,7 @@ impl From<FlussSinkConfig> for ResolvedFlussSinkConfig {
             dynamic_route_field: config
                 .dynamic_route_field
                 .unwrap_or(defaults.dynamic_route_field),
+            operation_column: config.operation_column.unwrap_or(defaults.operation_column),
             allowed_databases: config
                 .allowed_databases
                 .map(|databases| databases.into_iter().collect()),
@@ -638,15 +645,18 @@ mod tests {
         let default_config = ResolvedFlussSinkConfig::from(FlussSinkConfig::default());
         let config: FlussSinkConfig = serde_json::from_value(json!({
             "dynamic_routing": true,
-            "dynamic_route_field": "destination"
+            "dynamic_route_field": "destination",
+            "operation_column": "change"
         }))
         .expect("Dynamic routing settings should deserialize");
         let config = ResolvedFlussSinkConfig::from(config);
 
         assert!(!default_config.dynamic_routing);
         assert_eq!(default_config.dynamic_route_field, "table");
+        assert_eq!(default_config.operation_column, "op");
         assert!(config.dynamic_routing);
         assert_eq!(config.dynamic_route_field, "destination");
+        assert_eq!(config.operation_column, "change");
     }
 
     #[test]

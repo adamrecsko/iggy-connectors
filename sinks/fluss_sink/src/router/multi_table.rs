@@ -40,6 +40,7 @@ pub struct MultiTableRouter {
     schema_catalog: SchemaCatalog,
     auto_create_table: bool,
     route_key: String,
+    operation_column: Arc<str>,
     allowed_databases: Option<HashSet<String>>,
     max_tables: usize,
 }
@@ -53,9 +54,28 @@ impl MultiTableRouter {
             schema_catalog,
             auto_create_table: config.auto_create_table,
             route_key: config.dynamic_route_field.clone(),
+            operation_column: Arc::from(config.operation_column.as_str()),
             allowed_databases: config.allowed_databases.clone(),
             max_tables: config.max_tables,
         }
+    }
+
+    /// The route field holds `database.table`, so if it were also the operation column every
+    /// row of a primary-key table would carry the table path as its operation and be skipped.
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.operation_column.is_empty() {
+            return Err(Error::EmptyOperationColumn);
+        }
+        if self.route_key == *self.operation_column {
+            return Err(Error::RouteFieldIsOperationColumn {
+                field: self.route_key.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn row_operations(&self) -> RowOperations {
+        RowOperations::FromColumn(Arc::clone(&self.operation_column))
     }
 
     async fn resolve_schema_entry(
@@ -91,7 +111,7 @@ impl MultiTableRouter {
                 Some(schema) => schema,
                 None if self.auto_create_table => {
                     self.schema_catalog
-                        .infer_and_create_table(table, messages, writer)
+                        .infer_and_create_table(table, messages, writer, &self.row_operations())
                         .await?
                 }
                 None => {
@@ -151,7 +171,7 @@ impl MultiTableRouter {
                         &table,
                         &entry.table_descriptor,
                         batch,
-                        RowOperations::FromColumn,
+                        self.row_operations(),
                     )
                     .await
                 {
@@ -981,7 +1001,47 @@ mod tests {
         assert!(last_error.is_none());
         assert_eq!(writes.len(), 1);
         assert!(writes[0].has_primary_key);
-        assert_eq!(writes[0].row_operations, RowOperations::FromColumn);
+        assert_eq!(
+            writes[0].row_operations,
+            RowOperations::FromColumn("op".into())
+        );
+    }
+
+    #[test]
+    fn given_custom_operation_column_when_routing_should_read_operations_from_it() {
+        let config = ResolvedFlussSinkConfig {
+            operation_column: "change".to_owned(),
+            tables: HashMap::from([(
+                "fluss.orders".to_owned(),
+                TableConfig {
+                    primary_keys: Some(vec!["id".to_owned()]),
+                    ..TableConfig::default()
+                },
+            )]),
+            ..auto_create_config()
+        };
+        let router = MultiTableRouter::new(1, &config);
+        let writer = RecordingWriter::default();
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![json_message(
+                1,
+                r#"{"table":"fluss.orders","id":1,"change":"u"}"#,
+            )],
+        ));
+        let writes = writer
+            .writes
+            .lock()
+            .expect("table writes lock should not be poisoned");
+
+        assert_eq!(stat.written, 1);
+        assert!(last_error.is_none());
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0].row_operations,
+            RowOperations::FromColumn("change".into())
+        );
     }
 
     #[test]

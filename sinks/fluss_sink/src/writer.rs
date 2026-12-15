@@ -47,11 +47,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_REQUEST: &str = "write";
 const TABLE_LOOKUP_REQUEST: &str = "table lookup";
 const TABLE_CREATION_REQUEST: &str = "table creation";
-/// Name of the column that selects upsert or delete per row for `RowOperations::FromColumn`.
-const OPERATION_COLUMN_NAME: &str = "op";
-/// Value of `OPERATION_COLUMN_NAME` that upserts the row.
+/// Value of the operation column that upserts the row.
 const UPSERT_OPERATION: &str = "u";
-/// Value of `OPERATION_COLUMN_NAME` that deletes the row.
+/// Value of the operation column that deletes the row.
 const DELETE_OPERATION: &str = "d";
 
 #[derive(Debug, Error)]
@@ -150,9 +148,12 @@ pub enum WriterError {
     },
 
     #[error(
-        "Fluss table '{table_path}' has a primary key but no STRING `op` column, so the sink cannot tell an upsert from a delete"
+        "Fluss table '{table_path}' has a primary key but no STRING `{operation_column}` column, so the sink cannot tell an upsert from a delete"
     )]
-    MissingOperationColumn { table_path: TablePath },
+    MissingOperationColumn {
+        table_path: TablePath,
+        operation_column: Arc<str>,
+    },
 
     #[error(
         "Failed to create row reader for arrow batch record for table: '{table_path}': {source}"
@@ -328,36 +329,52 @@ impl FromStr for RowOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowOperations {
     UpsertAll,
-    FromColumn,
+    /// Reads upsert or delete per row from the named `STRING` column.
+    FromColumn(Arc<str>),
 }
 
 impl RowOperations {
-    pub fn supports(self, schema: &Schema) -> bool {
+    pub fn ensure_supported(
+        &self,
+        table_path: &TablePath,
+        schema: &Schema,
+    ) -> Result<(), WriterError> {
         match self {
-            Self::UpsertAll => true,
-            Self::FromColumn => schema
-                .field_with_name(OPERATION_COLUMN_NAME)
-                .is_ok_and(|field| field.data_type() == &DataType::Utf8),
+            Self::UpsertAll => Ok(()),
+            Self::FromColumn(column) => {
+                if schema
+                    .field_with_name(column)
+                    .is_ok_and(|field| field.data_type() == &DataType::Utf8)
+                {
+                    Ok(())
+                } else {
+                    Err(WriterError::MissingOperationColumn {
+                        table_path: table_path.clone(),
+                        operation_column: Arc::clone(column),
+                    })
+                }
+            }
         }
     }
 
     fn operation_column(
-        self,
+        &self,
         table_path: &TablePath,
         batch: &RecordBatch,
     ) -> Result<Option<StringArray>, WriterError> {
         match self {
             Self::UpsertAll => Ok(None),
-            Self::FromColumn => batch
-                .column_by_name(OPERATION_COLUMN_NAME)
-                .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            Self::FromColumn(column) => batch
+                .column_by_name(column)
+                .and_then(|values| values.as_any().downcast_ref::<StringArray>())
                 .cloned()
                 .map(Some)
                 .ok_or_else(|| WriterError::MissingOperationColumn {
                     table_path: table_path.clone(),
+                    operation_column: Arc::clone(column),
                 }),
         }
     }
@@ -596,7 +613,7 @@ impl FlussWriter {
         }
         if let Some((skipped_row, value)) = first_skipped {
             warn!(
-                "Fluss sink ID {}: Skipped {skipped_rows} rows for table '{table_path}' because op is not \"u\" or \"d\". First skipped row {skipped_row} has op {}",
+                "Fluss sink ID {}: Skipped {skipped_rows} rows for table '{table_path}' because the operation column is not \"u\" or \"d\". First skipped row {skipped_row} has {}",
                 self.connector_id,
                 value.map_or_else(|| "null".to_owned(), |value| format!("{value:?}"))
             );
@@ -1266,13 +1283,28 @@ mod tests {
     }
 
     #[test]
-    fn given_schema_when_checking_from_column_should_require_string_op_field() {
-        let schema = |data_type| Schema::new(vec![Field::new("op", data_type, true)]);
+    fn given_schema_when_checking_from_column_should_require_string_operation_field() {
+        let schema = |data_type| Schema::new(vec![Field::new("change", data_type, true)]);
+        let table = orders_table();
+        let from_column = RowOperations::FromColumn("change".into());
 
-        assert!(RowOperations::FromColumn.supports(&schema(DataType::Utf8)));
-        assert!(!RowOperations::FromColumn.supports(&schema(DataType::Int32)));
-        assert!(!RowOperations::FromColumn.supports(&Schema::empty()));
-        assert!(RowOperations::UpsertAll.supports(&Schema::empty()));
+        assert!(
+            from_column
+                .ensure_supported(&table, &schema(DataType::Utf8))
+                .is_ok()
+        );
+        for unsupported in [schema(DataType::Int32), Schema::empty()] {
+            assert!(matches!(
+                from_column.ensure_supported(&table, &unsupported),
+                Err(WriterError::MissingOperationColumn { operation_column, .. })
+                    if &*operation_column == "change"
+            ));
+        }
+        assert!(
+            RowOperations::UpsertAll
+                .ensure_supported(&table, &Schema::empty())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1290,7 +1322,7 @@ mod tests {
     fn given_string_op_column_when_reading_from_column_should_return_it() {
         let batch = single_column_batch("op", Arc::new(StringArray::from(vec!["u", "d"])));
 
-        let column = RowOperations::FromColumn
+        let column = RowOperations::FromColumn("op".into())
             .operation_column(&orders_table(), &batch)
             .expect("op column should be found")
             .expect("op column should be returned");
@@ -1305,7 +1337,7 @@ mod tests {
             single_column_batch("id", Arc::new(StringArray::from(vec!["1"]))),
             single_column_batch("op", Arc::new(Int32Array::from(vec![1]))),
         ] {
-            let error = RowOperations::FromColumn
+            let error = RowOperations::FromColumn("op".into())
                 .operation_column(&orders_table(), &batch)
                 .expect_err("op column should be required");
 

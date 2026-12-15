@@ -78,6 +78,7 @@ fields are added because missing fields use the connector defaults.
 | -------------------------- | ------ | ----------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `dynamic_routing`          | bool   | `false`           | `false` writes to one target table; `true` selects a table from each JSON payload.                               |
 | `dynamic_route_field`      | string | `"table"`         | JSON string field containing `database.table` when `dynamic_routing = true`.                                     |
+| `operation_column`         | string | `"op"`            | `STRING` column that selects upsert or delete per row of a primary-key table when `dynamic_routing = true`.      |
 | `allowed_databases`        | array  | unset             | Databases that dynamic routing may write to. Messages for other databases are refused. Unset allows all.         |
 | `max_tables`               | usize  | `1000`            | Maximum number of tables that dynamic routing keeps open. Messages for further tables are refused.               |
 | `target_database`          | string | `"fluss"`         | Target database for static routing. The database must already exist.                                             |
@@ -181,14 +182,15 @@ It converts each message into one row containing the configured Iggy metadata
 and a payload column. Set `payload_format` to select the payload column type.
 
 If a per-table configuration adds `primary_keys`, the sink uses a Fluss upsert
-writer. Static rows have no `op` column, so this mode does not issue deletes.
+writer. Static rows have no operation column, so this mode does not issue deletes.
 Partitioned log tables are written row by row; other log tables use an Arrow
 record batch.
 
 ### Multiple tables
 
 Set `dynamic_routing = true` to route each JSON message by `dynamic_route_field`. The
-field must contain a string in `database.table` form. For example:
+field must contain a string in `database.table` form. The sink refuses to start when
+`dynamic_route_field` equals `operation_column` or `operation_column` is empty. For example:
 
 ```toml
 [plugin_config]
@@ -247,13 +249,14 @@ place. Concurrent topics can pass the limit by the number of topics that open a
 new table at the same time.
 
 Tables without a primary key receive appends. A table with a primary key
-must have a `STRING` `op` column. Rows with `op` value `"u"` are upserted and
-rows with `"d"` are deleted. The sink skips rows with any other or a null `op`
-value, logs one warning per batch, and counts them as errors. The sink refuses
-writes to a primary-key table without that column and counts its rows as
-errors. With automatic creation, the sink creates a primary-key table only when
-the first batch for it has a string `op` field. The `table` and `op` fields are
-regular columns when they are present in the table schema.
+must have a `STRING` operation column, named by `operation_column` (default
+`op`). Rows with the value `"u"` are upserted and rows with `"d"` are deleted.
+The sink skips rows with any other or a null value, logs one warning per batch,
+and counts them as errors. The sink refuses writes to a primary-key table
+without that column and counts its rows as errors. With automatic creation, the
+sink creates a primary-key table only when the first batch for it has a string
+operation field. The route and operation fields are regular columns when they
+are present in the table schema.
 
 Messages without a valid route are skipped. If a table cannot be found and
 `auto_create_table = false`, messages for that table are skipped. The sink
