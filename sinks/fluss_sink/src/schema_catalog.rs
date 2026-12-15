@@ -22,7 +22,6 @@ use std::{
 
 use arrow::{
     datatypes::{DataType, FieldRef, Fields, Schema},
-    error::ArrowError,
     json::reader::infer_json_schema_from_iterator,
 };
 use fluss::{
@@ -69,6 +68,10 @@ pub enum Error {
         "No column type could be inferred for table {table_path}, every sampled field was null or empty"
     )]
     NoInferableColumns { table_path: TablePath },
+    #[error(
+        "Field {field} holds an integer above the BIGINT range, which a DOUBLE column would round. Create the table with a DECIMAL(20, 0) or STRING column for it"
+    )]
+    IntegerAboveBigint { field: String },
 }
 
 #[derive(Debug)]
@@ -362,22 +365,64 @@ fn without_null_element(
     reason = "Schema inference supports only JSON payloads"
 )]
 fn sample_and_infer_schema(messages: &[ConsumedMessage]) -> Result<Schema, Error> {
-    let sampler = messages.iter().map(|message| {
-        let id = message.id;
-        match &message.payload {
+    let values = messages
+        .iter()
+        .map(|message| match &message.payload {
             Payload::Json(value) => {
-                simd_json::serde::from_refowned_value::<serde_json::Value>(value)
-                    .map_err(|error| ArrowError::ExternalError(Box::new(error)))
+                simd_json::serde::from_refowned_value::<serde_json::Value>(value).map_err(|error| {
+                    Error::SampleFailed {
+                        reason: format!("[{}] {error}", message.id),
+                    }
+                })
             }
-            _ => Err(ArrowError::ExternalError(Box::new(Error::SampleFailed {
-                reason: format!("Only JSON Payload is supported for sampling and infer [{id}]"),
-            }))),
-        }
-    });
+            _ => Err(Error::SampleFailed {
+                reason: format!(
+                    "Only JSON Payload is supported for sampling and infer [{}]",
+                    message.id
+                ),
+            }),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-    infer_json_schema_from_iterator(sampler).map_err(|error| Error::SampleFailed {
-        reason: error.to_string(),
+    // Arrow infers DOUBLE for an integer above i64::MAX and would round it on write.
+    if let Some(field) = values.iter().find_map(integer_above_i64) {
+        return Err(Error::IntegerAboveBigint { field });
+    }
+
+    infer_json_schema_from_iterator(values.into_iter().map(Ok)).map_err(|error| {
+        Error::SampleFailed {
+            reason: error.to_string(),
+        }
     })
+}
+
+/// The path of the first integer above `i64::MAX` in `value`, in the dotted form of
+/// [`without_null_children`]. JSON parsing already rejects integers above `u64::MAX`.
+fn integer_above_i64(value: &serde_json::Value) -> Option<String> {
+    let serde_json::Value::Object(fields) = value else {
+        return None;
+    };
+    fields
+        .iter()
+        .find_map(|(name, field)| integer_above_i64_at(field, name))
+}
+
+fn integer_above_i64_at(value: &serde_json::Value, path: &str) -> Option<String> {
+    match value {
+        serde_json::Value::Number(number) => {
+            (number.is_u64() && !number.is_i64()).then(|| path.to_owned())
+        }
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .find_map(|(name, field)| integer_above_i64_at(field, &format!("{path}.{name}"))),
+        serde_json::Value::Array(items) => {
+            let path = format!("{path}[]");
+            items
+                .iter()
+                .find_map(|item| integer_above_i64_at(item, &path))
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -505,6 +550,83 @@ mod tests {
         assert_eq!(loaded_entry.arrow_schema.fields().len(), 1);
         assert_eq!(loaded_entry.arrow_schema.field(0).name(), "id");
         assert!(Arc::ptr_eq(&loaded_entry, &cached_entry));
+    }
+
+    #[test]
+    fn given_integer_above_i64_when_sampling_should_reject_inference() {
+        let cases = [
+            (r#"{"id":18446744073709551615}"#, "id"),
+            (
+                r#"{"id":1,"order":{"total":9223372036854775808}}"#,
+                "order.total",
+            ),
+            (
+                r#"{"id":1,"parts":[1,{"qty":18446744073709551615}]}"#,
+                "parts[].qty",
+            ),
+        ];
+
+        for (payload, expected_field) in cases {
+            let messages = [json_message(1, r#"{"id":1}"#), json_message(2, payload)];
+
+            let error = sample_and_infer_schema(&messages)
+                .expect_err("An integer above BIGINT should fail inference");
+
+            assert!(
+                matches!(&error, Error::IntegerAboveBigint { field } if field == expected_field),
+                "{payload}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_integers_within_i64_when_sampling_should_infer_bigint() {
+        let messages = [json_message(
+            1,
+            r#"{"max":9223372036854775807,"min":-9223372036854775808}"#,
+        )];
+
+        let schema = sample_and_infer_schema(&messages).expect("Schema should infer");
+
+        for name in ["max", "min"] {
+            assert_eq!(
+                schema
+                    .field_with_name(name)
+                    .expect("Field should be inferred")
+                    .data_type(),
+                &DataType::Int64
+            );
+        }
+    }
+
+    #[test]
+    fn given_integer_above_i64_when_inferring_should_not_create_or_cache_table() {
+        let catalog = SchemaCatalog::default();
+        let table = TablePath::new("fluss", "orders");
+        let writer = RecordingWriter::default();
+        let messages = [json_message(1, r#"{"id":18446744073709551615}"#)];
+
+        let error = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("Inference should fail");
+
+        assert!(matches!(
+            error,
+            Error::InferSchemaFailed { table_path, reason }
+                if table_path == table && reason.contains("Field id holds an integer above the BIGINT range")
+        ));
+        assert!(
+            writer
+                .created
+                .lock()
+                .expect("created tables lock should not be poisoned")
+                .is_empty()
+        );
+        assert!(catalog.get_schema_entry(&table).is_none());
     }
 
     #[test]
