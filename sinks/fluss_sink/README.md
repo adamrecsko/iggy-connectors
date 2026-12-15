@@ -213,8 +213,12 @@ The Iggy stream must use `schema = "json"` so the sink receives JSON payloads.
 For an existing table, the sink loads its Fluss schema. For a missing table
 with automatic creation enabled, it infers columns and types from the JSON
 messages in the first batch for that table, then applies its `tables` settings.
-Nested JSON objects and arrays become corresponding Fluss fields. Later
-messages use the cached schema; the sink does not evolve an existing table.
+Nested JSON objects and arrays become corresponding Fluss fields. The sink does
+not create the table when a sampled field holds an integer above the `BIGINT`
+range, because a `DOUBLE` column would round it. It skips the table's messages
+in that batch and counts them as errors. Create such a table with a
+`DECIMAL(20, 0)` or `STRING` column for that field. Later messages use the
+cached schema; the sink does not evolve an existing table.
 
 The sink drops payload fields that are not columns of the table schema. It
 does not log or count them, and it writes the rest of the row. With automatic
