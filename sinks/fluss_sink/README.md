@@ -255,7 +255,9 @@ The sink skips rows with any other or a null value, logs one warning per batch,
 and counts them as errors. The sink refuses writes to a primary-key table
 without that column, or with that column in its primary key, and counts its
 rows as errors. With the column in the key, a delete would target a different
-row than the upsert it should remove. With dynamic routing, the sink refuses
+row than the upsert it should remove. A refused table is not cached and does
+not count against `max_tables`, so the sink checks it again on the next batch
+and writes to it once the table is fixed. With dynamic routing, the sink refuses
 to start when a `tables` entry lists `operation_column` in `primary_keys`.
 With automatic creation, the sink creates a primary-key table only when the first batch for it has a string
 operation field. The route and operation fields are regular columns when they

@@ -75,7 +75,7 @@ impl StaticTableRouter {
         let schema_catalog = SchemaCatalog::default();
 
         let entry = match schema_catalog
-            .load_from_table(&self.table_path, writer)
+            .load_from_table(&self.table_path, writer, &RowOperations::UpsertAll)
             .await?
         {
             Some(entry) => entry,
@@ -89,7 +89,7 @@ impl StaticTableRouter {
                     .await?;
                 // Another sink can win the create with a different schema, so use what Fluss has.
                 schema_catalog
-                    .load_from_table(&self.table_path, writer)
+                    .load_from_table(&self.table_path, writer, &RowOperations::UpsertAll)
                     .await?
                     .ok_or_else(|| Error::Init {
                         reason: format!(
