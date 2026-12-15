@@ -21,7 +21,7 @@ use std::{
 };
 
 use arrow::{
-    datatypes::{DataType, Schema},
+    datatypes::{DataType, FieldRef, Fields, Schema},
     error::ArrowError,
     json::reader::infer_json_schema_from_iterator,
 };
@@ -264,21 +264,18 @@ fn drop_null_fields(
     schema: &Schema,
     table: &TablePath,
 ) -> Result<Schema, Error> {
-    let (null_fields, fields): (Vec<_>, Vec<_>) = schema
+    let mut dropped = Vec::new();
+    let fields = schema
         .fields()
         .iter()
-        .cloned()
-        .partition(|field| contains_null_type(field.data_type()));
+        .filter_map(|field| without_null_children(field, field.name(), &mut dropped))
+        .collect::<Vec<_>>();
 
-    if !null_fields.is_empty() {
-        let names = null_fields
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+    if !dropped.is_empty() {
         warn!(
-            "Fluss sink ID {}: Leaving out columns [{names}] of table '{table}', every sampled value was null or empty",
-            connector_id
+            "Fluss sink ID {}: Leaving out columns [{}] of table '{table}', every sampled value was null or empty",
+            connector_id,
+            dropped.join(", ")
         );
     }
 
@@ -291,21 +288,72 @@ fn drop_null_fields(
     Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
+/// Returns `field` without the parts whose type could not be inferred, or `None` when nothing
+/// typed is left. A struct keeps its typed children, so one null child does not cost the
+/// populated ones. `dropped` collects the dotted path of each part left out.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "Only Null and the nested types that can contain it need a check"
 )]
-fn contains_null_type(data_type: &DataType) -> bool {
-    match data_type {
-        DataType::Null => true,
-        DataType::List(item)
-        | DataType::LargeList(item)
-        | DataType::FixedSizeList(item, _)
-        | DataType::Map(item, _) => contains_null_type(item.data_type()),
-        DataType::Struct(fields) => fields
-            .iter()
-            .any(|field| contains_null_type(field.data_type())),
-        _ => false,
+fn without_null_children(
+    field: &FieldRef,
+    path: &str,
+    dropped: &mut Vec<String>,
+) -> Option<FieldRef> {
+    let data_type = match field.data_type() {
+        DataType::Null => {
+            dropped.push(path.to_owned());
+            return None;
+        }
+        DataType::Struct(children) => {
+            let children = children
+                .iter()
+                .filter_map(|child| {
+                    without_null_children(child, &format!("{path}.{}", child.name()), dropped)
+                })
+                .collect::<Fields>();
+            // Each removed child is reported by its own path, so an emptied struct is not.
+            if children.is_empty() {
+                return None;
+            }
+            Some(DataType::Struct(children))
+        }
+        DataType::List(item) => {
+            without_null_element(item, path, dropped, false).map(DataType::List)
+        }
+        DataType::LargeList(item) => {
+            without_null_element(item, path, dropped, false).map(DataType::LargeList)
+        }
+        DataType::FixedSizeList(item, size) => without_null_element(item, path, dropped, false)
+            .map(|item| DataType::FixedSizeList(item, *size)),
+        // A map needs both its key and its value, so it is kept whole or not at all.
+        DataType::Map(entries, sorted) => without_null_element(entries, path, dropped, true)
+            .map(|entries| DataType::Map(entries, *sorted)),
+        _ => return Some(Arc::clone(field)),
+    };
+
+    data_type.map(|data_type| Arc::new(field.as_ref().clone().with_data_type(data_type)))
+}
+
+/// Prunes the element of a list or map. Without a typed element the whole collection is left
+/// out and reported under `path`. With `whole`, any removed part drops the collection too.
+fn without_null_element(
+    element: &FieldRef,
+    path: &str,
+    dropped: &mut Vec<String>,
+    whole: bool,
+) -> Option<FieldRef> {
+    let mut element_dropped = Vec::new();
+    let element = without_null_children(element, &format!("{path}[]"), &mut element_dropped);
+    match element {
+        Some(element) if !whole || element_dropped.is_empty() => {
+            dropped.append(&mut element_dropped);
+            Some(element)
+        }
+        _ => {
+            dropped.push(path.to_owned());
+            None
+        }
     }
 }
 
@@ -345,11 +393,14 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
     use fluss::metadata::{TableDescriptor, TablePath};
     use iggy_connector_sdk::{ConsumedMessage, Schema as IggySchema};
 
-    use super::{Error, SchemaCatalog, sample_and_infer_schema, table_descriptor_from_schema};
+    use super::{
+        Error, SchemaCatalog, sample_and_infer_schema, table_descriptor_from_schema,
+        without_null_children,
+    };
     use crate::{
         config::TableConfig,
         writer::{RowOperations, Stat, TableWriter, WriterError},
@@ -713,6 +764,117 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(names, ["id"]);
+    }
+
+    #[test]
+    fn given_struct_with_null_child_when_inferring_should_keep_populated_children() {
+        let catalog = SchemaCatalog::default();
+        let table = TablePath::new("fluss", "orders");
+        let writer = RecordingWriter::default();
+        let messages = [json_message(
+            1,
+            r#"{"id":1,"customer":{"name":"Ada","middle":null},"items":[{"sku":"a","note":null}]}"#,
+        )];
+
+        let entry = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect("Table should be created with the populated children");
+        let schema = &entry.arrow_schema;
+        let customer = schema
+            .field_with_name("customer")
+            .expect("Customer should be kept");
+        let items = schema
+            .field_with_name("items")
+            .expect("Items should be kept");
+
+        assert_eq!(
+            customer.data_type(),
+            &DataType::Struct(Fields::from(vec![Field::new("name", DataType::Utf8, true)]))
+        );
+        let DataType::List(item) = items.data_type() else {
+            panic!("Items should stay a list, got {:?}", items.data_type());
+        };
+        assert_eq!(
+            item.data_type(),
+            &DataType::Struct(Fields::from(vec![Field::new("sku", DataType::Utf8, true)]))
+        );
+        assert_eq!(
+            writer
+                .created
+                .lock()
+                .expect("created tables lock should not be poisoned")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn given_nested_null_parts_when_pruning_should_report_each_dropped_path() {
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Null, true),
+            ])),
+            false,
+        );
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new(
+                "customer",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("name", DataType::Utf8, true),
+                    Field::new("middle", DataType::Null, true),
+                    Field::new(
+                        "address",
+                        DataType::Struct(Fields::from(vec![Field::new(
+                            "zip",
+                            DataType::Null,
+                            true,
+                        )])),
+                        true,
+                    ),
+                ])),
+                true,
+            ),
+            Field::new_list("tags", Field::new_list_field(DataType::Null, true), true),
+            Field::new_list(
+                "items",
+                Field::new_list_field(
+                    DataType::Struct(Fields::from(vec![
+                        Field::new("sku", DataType::Utf8, true),
+                        Field::new("note", DataType::Null, true),
+                    ])),
+                    true,
+                ),
+                true,
+            ),
+            Field::new("labels", DataType::Map(Arc::new(entries), false), true),
+        ]);
+        let mut dropped = Vec::new();
+
+        let kept = schema
+            .fields()
+            .iter()
+            .filter_map(|field| without_null_children(field, field.name(), &mut dropped))
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+
+        assert_eq!(kept, ["id", "customer", "items"]);
+        assert_eq!(
+            dropped,
+            [
+                "customer.middle",
+                "customer.address.zip",
+                "tags",
+                "items[].note",
+                "labels"
+            ]
+        );
     }
 
     #[test]
