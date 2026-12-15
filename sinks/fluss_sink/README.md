@@ -221,7 +221,8 @@ does not log or count them, and it writes the rest of the row. With automatic
 creation, this includes a field that first appears after the first batch for
 the table. It also includes a field whose sampled values in the first batch
 were all null or empty, but the sink logs a warning with those column names
-when it creates the table.
+when it creates the table. Inside a nested object only that field is left out,
+for example `customer.middle`, and the object keeps its other fields.
 
 Each JSON value is decoded as the type of its column in that schema. A JSON
 number or boolean becomes text only when its column is `STRING`, for example

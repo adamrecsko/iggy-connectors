@@ -1063,6 +1063,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn given_struct_with_null_child_when_routing_should_create_table_without_it_and_keep_writing() {
+        let router = MultiTableRouter::new(1, &auto_create_config());
+        let writer = RecordingWriter::default();
+        run_async(router.route(
+            &writer,
+            vec![json_message(
+                1,
+                r#"{"table":"fluss.orders","id":1,"customer":{"name":"Ada","middle":null}}"#,
+            )],
+        ));
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![json_message(
+                2,
+                r#"{"table":"fluss.orders","id":2,"customer":{"name":"Bo","middle":"K"}}"#,
+            )],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (1, 0));
+        assert!(last_error.is_none());
+        let table_descriptor = writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .get(&TablePath::new("fluss", "orders"))
+            .cloned()
+            .expect("Table should be created");
+        let customer = table_descriptor
+            .schema()
+            .columns()
+            .iter()
+            .find(|column| column.name() == "customer")
+            .expect("Customer column should be created")
+            .data_type()
+            .to_string();
+        assert!(customer.contains("name"), "{customer}");
+        assert!(!customer.contains("middle"), "{customer}");
+    }
+
     fn keyed_table(with_operation_column: bool) -> TableDescriptor {
         let mut columns = vec![Column::new("id", DataTypes::string().as_non_nullable())];
         if with_operation_column {
