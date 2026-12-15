@@ -92,6 +92,13 @@ pub enum Error {
     RouteFieldIsOperationColumn { field: String },
     #[error("operation_column must not be empty")]
     EmptyOperationColumn,
+    #[error(
+        "tables.\"{table}\".primary_keys includes the operation column \"{operation_column}\", so a delete would target a different row than the upsert it should remove"
+    )]
+    OperationColumnInConfiguredPrimaryKey {
+        table: String,
+        operation_column: String,
+    },
 }
 
 impl From<writer::WriterError> for Error {
@@ -131,7 +138,10 @@ impl From<Error> for ConnectorError {
             | Error::DatabaseNotAllowed { .. } => Self::InvalidRecordValue(message),
             Error::TableLimitReached { .. }
             | Error::RouteFieldIsOperationColumn { .. }
-            | Error::EmptyOperationColumn => Self::InvalidConfigValue(message),
+            | Error::EmptyOperationColumn
+            | Error::OperationColumnInConfiguredPrimaryKey { .. } => {
+                Self::InvalidConfigValue(message)
+            }
         }
     }
 }
@@ -149,8 +159,10 @@ mod tests {
     };
     use iggy_connector_sdk::Error as ConnectorError;
 
+    use std::collections::HashMap;
+
     use super::{Error, Router};
-    use crate::{ResolvedFlussSinkConfig, schema_catalog, writer::WriterError};
+    use crate::{ResolvedFlussSinkConfig, TableConfig, schema_catalog, writer::WriterError};
 
     fn dynamic_router(route_field: &str, operation_column: &str) -> Router {
         Router::from_config(
@@ -204,6 +216,72 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    fn router_with_primary_keys(dynamic_routing: bool, tables: &[(&str, &[&str])]) -> Router {
+        let tables = tables
+            .iter()
+            .map(|(table, primary_keys)| {
+                (
+                    (*table).to_owned(),
+                    TableConfig {
+                        primary_keys: Some(
+                            primary_keys.iter().map(|&key| key.to_owned()).collect(),
+                        ),
+                        ..TableConfig::default()
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        Router::from_config(
+            1,
+            &ResolvedFlussSinkConfig {
+                dynamic_routing,
+                operation_column: "change".to_owned(),
+                tables,
+                ..ResolvedFlussSinkConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn given_operation_column_in_configured_primary_key_when_validating_should_return_config_error()
+    {
+        let error = router_with_primary_keys(
+            true,
+            &[
+                ("db.orders", &["id"]),
+                ("db.zeta", &["id", "change"]),
+                ("db.alpha", &["change"]),
+            ],
+        )
+        .validate()
+        .expect_err("A configured primary key with the operation column should be refused");
+
+        assert!(matches!(
+            &error,
+            Error::OperationColumnInConfiguredPrimaryKey { table, operation_column }
+                if table == "db.alpha" && operation_column == "change"
+        ));
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::InvalidConfigValue(_)
+        ));
+    }
+
+    #[test]
+    fn given_configured_primary_keys_without_operation_column_when_validating_should_accept() {
+        let router =
+            router_with_primary_keys(true, &[("db.orders", &["id", "op"]), ("db.events", &[])]);
+
+        assert!(router.validate().is_ok());
+    }
+
+    #[test]
+    fn given_static_routing_when_validating_should_ignore_configured_primary_keys() {
+        let router = router_with_primary_keys(false, &[("db.orders", &["id", "change"])]);
+
+        assert!(router.validate().is_ok());
     }
 
     #[test]
