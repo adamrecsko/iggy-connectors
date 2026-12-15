@@ -26,6 +26,7 @@ use fluss::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer};
+use thiserror::Error;
 
 /// Column type of the payload in the static table.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -316,6 +317,31 @@ impl From<FlussSinkConfig> for ResolvedFlussSinkConfig {
     }
 }
 
+/// Settings that fluss-rs accepts but that would make every write fail or lose data.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error("writer_acks must be \"all\", \"-1\", \"0\" or \"1\", got \"{acks}\"")]
+    UnsupportedWriterAcks { acks: String },
+}
+
+/// Checks the writer settings before the sink connects.
+///
+/// fluss-rs checks `writer_acks` only when idempotence is on, and parses any other
+/// integer, so a value such as `2` would open the sink and then fail every write.
+///
+/// # Errors
+///
+/// Returns the first setting that the sink does not support.
+pub fn validate_writer_config(config: &FlussConfig) -> Result<(), ConfigError> {
+    let acks = config.writer_acks.as_str();
+    if !(acks.eq_ignore_ascii_case("all") || matches!(acks, "-1" | "0" | "1")) {
+        return Err(ConfigError::UnsupportedWriterAcks {
+            acks: acks.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Env overrides and TOML integers reach serde as numbers, so `-1` must be
 /// accepted as well as `"all"`.
 #[derive(Deserialize)]
@@ -348,9 +374,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        DEFAULT_FLUSS_WRITER_RETRIES, DEFAULT_MAX_TABLES, DEFAULT_REQUEST_TIMEOUT_MS,
+        ConfigError, DEFAULT_FLUSS_WRITER_RETRIES, DEFAULT_MAX_TABLES, DEFAULT_REQUEST_TIMEOUT_MS,
         DEFAULT_WRITER_BUFFER_WAIT_TIMEOUT_MS, FlussSinkConfig, PayloadFormat,
-        ResolvedFlussSinkConfig, TableConfig,
+        ResolvedFlussSinkConfig, TableConfig, validate_writer_config,
     };
 
     #[test]
@@ -501,6 +527,44 @@ mod tests {
 
             assert_eq!(config.writer_acks.as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn given_supported_acks_when_validating_should_accept() {
+        for acks in ["all", "ALL", "All", "-1", "0", "1"] {
+            let config = FlussConfig {
+                writer_acks: acks.to_owned(),
+                ..FlussConfig::default()
+            };
+
+            assert_eq!(validate_writer_config(&config), Ok(()), "acks {acks}");
+        }
+    }
+
+    #[test]
+    fn given_unsupported_acks_when_validating_should_reject() {
+        for acks in ["2", "-2", "", "none", " all"] {
+            let config = FlussConfig {
+                writer_acks: acks.to_owned(),
+                writer_enable_idempotence: false,
+                ..FlussConfig::default()
+            };
+
+            assert_eq!(
+                validate_writer_config(&config),
+                Err(ConfigError::UnsupportedWriterAcks {
+                    acks: acks.to_owned()
+                }),
+                "acks {acks}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_default_sink_config_when_validating_should_accept() {
+        let config = ResolvedFlussSinkConfig::from(FlussSinkConfig::default());
+
+        assert_eq!(validate_writer_config(&config.fluss), Ok(()));
     }
 
     #[test]
