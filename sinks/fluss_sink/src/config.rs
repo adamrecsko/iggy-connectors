@@ -140,6 +140,14 @@ pub struct TableConfig {
 }
 
 impl TableConfig {
+    /// Whether `column` is one of the configured primary key columns.
+    #[must_use]
+    pub fn primary_key_contains(&self, column: &str) -> bool {
+        self.primary_keys
+            .as_ref()
+            .is_some_and(|primary_keys| primary_keys.iter().any(|key| key == column))
+    }
+
     /// Adds the configured primary key to `builder`.
     ///
     /// # Errors
@@ -657,6 +665,20 @@ mod tests {
         assert!(config.dynamic_routing);
         assert_eq!(config.dynamic_route_field, "destination");
         assert_eq!(config.operation_column, "change");
+    }
+
+    #[test]
+    fn given_table_config_when_checking_primary_key_should_match_exact_column_names() {
+        let keyed = TableConfig {
+            primary_keys: Some(vec!["id".to_owned(), "op".to_owned()]),
+            ..TableConfig::default()
+        };
+
+        assert!(keyed.primary_key_contains("op"));
+        assert!(keyed.primary_key_contains("id"));
+        assert!(!keyed.primary_key_contains("o"));
+        assert!(!keyed.primary_key_contains("OP"));
+        assert!(!TableConfig::default().primary_key_contains("op"));
     }
 
     #[test]

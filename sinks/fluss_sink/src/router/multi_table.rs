@@ -71,6 +71,20 @@ impl MultiTableRouter {
                 field: self.route_key.clone(),
             });
         }
+        // The smallest name keeps the reported table stable across HashMap orders.
+        if let Some(table) = self
+            .schema_catalog
+            .table_configs()
+            .iter()
+            .filter(|(_, table_config)| table_config.primary_key_contains(&self.operation_column))
+            .map(|(table, _)| table)
+            .min()
+        {
+            return Err(Error::OperationColumnInConfiguredPrimaryKey {
+                table: table.clone(),
+                operation_column: self.operation_column.to_string(),
+            });
+        }
         Ok(())
     }
 

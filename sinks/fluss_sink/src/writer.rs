@@ -156,6 +156,14 @@ pub enum WriterError {
     },
 
     #[error(
+        "Fluss table '{table_path}' has the operation column `{operation_column}` in its primary key, so a delete would target a different row than the upsert it should remove"
+    )]
+    OperationColumnInPrimaryKey {
+        table_path: TablePath,
+        operation_column: Arc<str>,
+    },
+
+    #[error(
         "Failed to create row reader for arrow batch record for table: '{table_path}': {source}"
     )]
     CreateColumnarRow {
@@ -184,9 +192,9 @@ impl From<WriterError> for ConnectorError {
             WriterError::CloseConnection { .. } | WriterError::RequestTimeout { .. } => {
                 Self::Connection(message)
             }
-            WriterError::TableNotFound { .. } | WriterError::MissingOperationColumn { .. } => {
-                Self::SchemaMismatch(message)
-            }
+            WriterError::TableNotFound { .. }
+            | WriterError::MissingOperationColumn { .. }
+            | WriterError::OperationColumnInPrimaryKey { .. } => Self::SchemaMismatch(message),
             WriterError::GetAdminClient { source }
             | WriterError::CreateTable { source, .. }
             | WriterError::GetTableFailed { source, .. }
@@ -337,27 +345,40 @@ pub enum RowOperations {
 }
 
 impl RowOperations {
+    /// A primary-key table needs the operation column as a `STRING` outside the key. With the
+    /// column in the key, a delete of `(id, "d")` would leave the row stored as `(id, "u")`.
     pub fn ensure_supported(
         &self,
         table_path: &TablePath,
+        table_descriptor: &TableDescriptor,
         schema: &Schema,
     ) -> Result<(), WriterError> {
-        match self {
-            Self::UpsertAll => Ok(()),
-            Self::FromColumn(column) => {
-                if schema
-                    .field_with_name(column)
-                    .is_ok_and(|field| field.data_type() == &DataType::Utf8)
-                {
-                    Ok(())
-                } else {
-                    Err(WriterError::MissingOperationColumn {
-                        table_path: table_path.clone(),
-                        operation_column: Arc::clone(column),
-                    })
-                }
-            }
+        let Self::FromColumn(column) = self else {
+            return Ok(());
+        };
+        let Some(primary_key) = table_descriptor.schema().primary_key() else {
+            return Ok(());
+        };
+        if primary_key
+            .column_names()
+            .iter()
+            .any(|name| name.as_str() == &**column)
+        {
+            return Err(WriterError::OperationColumnInPrimaryKey {
+                table_path: table_path.clone(),
+                operation_column: Arc::clone(column),
+            });
         }
+        if !schema
+            .field_with_name(column)
+            .is_ok_and(|field| field.data_type() == &DataType::Utf8)
+        {
+            return Err(WriterError::MissingOperationColumn {
+                table_path: table_path.clone(),
+                operation_column: Arc::clone(column),
+            });
+        }
+        Ok(())
     }
 
     fn operation_column(
@@ -574,6 +595,7 @@ impl FlussWriter {
         batch: RecordBatch,
         row_operations: RowOperations,
     ) -> Result<Stat, WriterError> {
+        row_operations.ensure_supported(table_path, table_descriptor, &batch.schema())?;
         let operations_column = row_operations.operation_column(table_path, &batch)?;
 
         let writer = self.create_upsert_writer(table_path).await?;
@@ -1282,27 +1304,79 @@ mod tests {
         }
     }
 
+    fn keyed_descriptor(primary_key: &[&str]) -> TableDescriptor {
+        let mut builder = fluss::metadata::Schema::builder().with_columns(vec![
+            Column::new("id", DataTypes::string().as_non_nullable()),
+            Column::new("change", DataTypes::string()),
+        ]);
+        if !primary_key.is_empty() {
+            builder = builder
+                .primary_key(primary_key.iter().map(|&name| name.to_owned()))
+                .expect("Primary key should be valid");
+        }
+        TableDescriptor::builder()
+            .schema(builder.build().expect("Fluss schema should build"))
+            .build()
+            .expect("Table descriptor should build")
+    }
+
     #[test]
-    fn given_schema_when_checking_from_column_should_require_string_operation_field() {
+    fn given_primary_key_table_when_checking_from_column_should_require_string_operation_field() {
         let schema = |data_type| Schema::new(vec![Field::new("change", data_type, true)]);
         let table = orders_table();
+        let descriptor = keyed_descriptor(&["id"]);
         let from_column = RowOperations::FromColumn("change".into());
 
         assert!(
             from_column
-                .ensure_supported(&table, &schema(DataType::Utf8))
+                .ensure_supported(&table, &descriptor, &schema(DataType::Utf8))
                 .is_ok()
         );
         for unsupported in [schema(DataType::Int32), Schema::empty()] {
             assert!(matches!(
-                from_column.ensure_supported(&table, &unsupported),
+                from_column.ensure_supported(&table, &descriptor, &unsupported),
                 Err(WriterError::MissingOperationColumn { operation_column, .. })
                     if &*operation_column == "change"
             ));
         }
+    }
+
+    #[test]
+    fn given_operation_column_in_primary_key_when_checking_should_return_schema_mismatch() {
+        let schema = Schema::new(vec![Field::new("change", DataType::Utf8, false)]);
+        let descriptor = keyed_descriptor(&["id", "change"]);
+
+        let error = RowOperations::FromColumn("change".into())
+            .ensure_supported(&orders_table(), &descriptor, &schema)
+            .expect_err("The operation column should not be part of the primary key");
+
+        assert!(matches!(
+            &error,
+            WriterError::OperationColumnInPrimaryKey { operation_column, .. }
+                if &**operation_column == "change"
+        ));
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::SchemaMismatch(_)
+        ));
+    }
+
+    #[test]
+    fn given_log_table_or_upsert_all_when_checking_should_accept_any_schema() {
+        let table = orders_table();
+
+        assert!(
+            RowOperations::FromColumn("change".into())
+                .ensure_supported(&table, &keyed_descriptor(&[]), &Schema::empty())
+                .is_ok()
+        );
         assert!(
             RowOperations::UpsertAll
-                .ensure_supported(&table, &Schema::empty())
+                .ensure_supported(
+                    &table,
+                    &keyed_descriptor(&["id", "change"]),
+                    &Schema::empty()
+                )
                 .is_ok()
         );
     }

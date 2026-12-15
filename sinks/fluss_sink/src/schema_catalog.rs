@@ -93,6 +93,10 @@ impl SchemaCatalog {
         }
     }
 
+    pub const fn table_configs(&self) -> &HashMap<String, TableConfig> {
+        &self.table_config
+    }
+
     pub fn get_schema_entry(&self, table: &TablePath) -> Option<Arc<SchemaEntry>> {
         self.table_to_entry
             .lock()
@@ -177,10 +181,8 @@ impl SchemaCatalog {
         let table_descriptor =
             table_descriptor_from_schema(&schema, table, self.table_config.get(&table.to_string()))
                 .map_err(infer_failed)?;
-        // A primary-key table created without the operation column would refuse every later write.
-        if table_descriptor.has_primary_key() {
-            row_operations.ensure_supported(table, &schema)?;
-        }
+        // A table that the writer would refuse must not be created.
+        row_operations.ensure_supported(table, &table_descriptor, &schema)?;
         writer
             .create_table_if_not_exists(table, &table_descriptor)
             .await?;
@@ -740,6 +742,45 @@ mod tests {
         assert!(matches!(
             error,
             Error::Writer(WriterError::MissingOperationColumn { table_path, operation_column })
+                if table_path == table && &*operation_column == "op"
+        ));
+        assert!(
+            writer
+                .created
+                .lock()
+                .expect("created tables lock should not be poisoned")
+                .is_empty()
+        );
+        assert!(catalog.get_schema_entry(&table).is_none());
+    }
+
+    #[test]
+    fn given_op_field_in_primary_key_when_inferring_should_not_create_or_cache_table() {
+        let table = TablePath::new("fluss", "orders");
+        let catalog = SchemaCatalog::new(
+            1,
+            HashMap::from([(
+                table.to_string(),
+                TableConfig {
+                    primary_keys: Some(vec!["id".to_owned(), "op".to_owned()]),
+                    ..TableConfig::default()
+                },
+            )]),
+        );
+        let writer = RecordingWriter::default();
+        let messages = [json_message(1, r#"{"id":1,"op":"u"}"#)];
+
+        let error = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("A primary key with the op column should not be created");
+
+        assert!(matches!(
+            error,
+            Error::Writer(WriterError::OperationColumnInPrimaryKey { table_path, operation_column })
                 if table_path == table && &*operation_column == "op"
         ));
         assert!(
