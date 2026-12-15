@@ -27,12 +27,16 @@ use fluss::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer};
 
+/// Column type of the payload in the static table.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PayloadFormat {
+    /// Raw payload bytes in a `BYTES` column.
     Bytea,
+    /// JSON text in a `STRING` column.
     #[default]
     Json,
+    /// Text payload in a `STRING` column.
     Text,
 }
 
@@ -48,52 +52,95 @@ const DEFAULT_INCLUDE_METADATA: bool = true;
 const DEFAULT_INCLUDE_CHECKSUM: bool = true;
 const DEFAULT_INCLUDE_TIMESTAMP: bool = true;
 
+/// Plugin configuration of the Fluss sink, read from `plugin_config`. Unset fields take their
+/// defaults.
 #[derive(Default, Deserialize, Clone)]
 pub struct FlussSinkConfig {
+    /// Fluss coordinator address.
     pub bootstrap_servers: Option<String>,
+    /// Maximum writer request size in bytes.
     pub writer_request_max_size: Option<i32>,
+    /// Required acknowledgements: `all`, `-1`, `0` or `1`, as a string or an integer.
     #[serde(default, deserialize_with = "deserialize_writer_acks")]
     pub writer_acks: Option<String>,
+    /// Maximum retries for transient writer failures.
     pub writer_retries: Option<i32>,
+    /// Target writer batch size in bytes.
     pub writer_batch_size: Option<i32>,
+    /// Bucket selection for tables without bucket keys.
     pub writer_bucket_no_key_assigner: Option<NoKeyAssigner>,
+    /// Maximum time in milliseconds to wait for a writer batch to fill before sending it.
     pub writer_batch_timeout_ms: Option<i64>,
+    /// Tag batches with writer IDs and per-bucket sequence numbers so Fluss can deduplicate retried batches.
     pub writer_enable_idempotence: Option<bool>,
+    /// Maximum unacknowledged requests per bucket.
     pub writer_max_inflight_requests_per_bucket: Option<usize>,
+    /// Total memory in bytes available for buffered write batches.
     pub writer_buffer_memory_size: Option<usize>,
+    /// Maximum time in milliseconds to wait for writer buffer memory.
     pub writer_buffer_wait_timeout_ms: Option<u64>,
+    /// TCP connection timeout in milliseconds.
     pub connect_timeout_ms: Option<u64>,
+    /// Maximum time in milliseconds for a flush with its acknowledgements, a table lookup, or a table creation.
     pub request_timeout_ms: Option<u64>,
+    /// `PLAINTEXT` without authentication or `sasl` for SASL authentication.
     pub security_protocol: Option<String>,
+    /// SASL mechanism.
     pub security_sasl_mechanism: Option<String>,
+    /// SASL username, required when `security_protocol` is `sasl`.
     pub security_sasl_username: Option<String>,
+    /// SASL password, required when `security_protocol` is `sasl`.
     pub security_sasl_password: Option<SecretString>,
+    /// Target database for static routing.
     pub target_database: Option<String>,
+    /// Target table for static routing.
     pub target_table: Option<String>,
+    /// Create missing tables.
     pub auto_create_table: Option<bool>,
+    /// Include the Iggy offset, timestamp, stream, topic and partition columns in an automatically created static table.
     pub include_metadata: Option<bool>,
+    /// Include the checksum column in an automatically created static table.
     pub include_checksum: Option<bool>,
+    /// Include the origin timestamp column in an automatically created static table.
     pub include_origin_timestamp: Option<bool>,
+    /// Payload column format of the static table.
     pub payload_format: Option<PayloadFormat>,
+    /// Select the target table from each JSON payload instead of writing to one table.
     pub dynamic_routing: Option<bool>,
+    /// JSON string field that holds `database.table` when dynamic routing is on.
     pub dynamic_route_field: Option<String>,
+    /// Databases that dynamic routing may write to. Unset allows every database.
     pub allowed_databases: Option<Vec<String>>,
+    /// Maximum number of tables that dynamic routing caches at once.
     pub max_tables: Option<usize>,
+    /// Creation options per table, keyed by `database.table`.
     pub tables: Option<HashMap<String, TableConfig>>,
+    /// Log one info line per batch.
     pub verbose_logging: Option<bool>,
 }
 
+/// Options the sink applies when it creates a table. They do not alter an existing table.
 #[derive(Debug, Default, Deserialize, Clone, PartialEq, Eq)]
 pub struct TableConfig {
+    /// Column names of the primary key. Absent or empty creates a log table.
     pub primary_keys: Option<Vec<String>>,
+    /// Columns that partition the table.
     pub partitioned_by: Option<Vec<String>>,
+    /// Columns that distribute rows across buckets.
     pub bucket_keys: Option<Vec<String>>,
+    /// Number of buckets.
     pub bucket_count: Option<i32>,
+    /// Fluss table properties.
     pub properties: Option<HashMap<String, String>>,
 }
 
 impl TableConfig {
-    pub(crate) fn enrich_schema_builder(
+    /// Adds the configured primary key to `builder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Fluss error when the schema builder rejects the primary key.
+    pub fn enrich_schema_builder(
         &self,
         mut builder: SchemaBuilder,
     ) -> fluss::error::Result<SchemaBuilder> {
@@ -106,7 +153,9 @@ impl TableConfig {
         Ok(builder)
     }
 
-    pub(crate) fn enrich_descriptor_builder(
+    /// Adds the configured buckets, partition keys and properties to `builder`.
+    #[must_use]
+    pub fn enrich_descriptor_builder(
         &self,
         mut builder: TableDescriptorBuilder,
     ) -> TableDescriptorBuilder {
@@ -127,23 +176,27 @@ impl TableConfig {
 }
 
 #[derive(Clone)]
-pub(crate) struct ResolvedFlussSinkConfig {
-    pub(crate) fluss: FlussConfig,
-    pub(crate) request_timeout: Duration,
-    pub(crate) target_database: String,
-    pub(crate) target_table: String,
-    pub(crate) auto_create_table: bool,
-    pub(crate) include_metadata: bool,
-    pub(crate) include_checksum: bool,
-    pub(crate) include_origin_timestamp: bool,
-    pub(crate) payload_format: PayloadFormat,
-    pub(crate) dynamic_routing: bool,
-    pub(crate) dynamic_route_field: String,
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each flag mirrors an independent boolean setting of the plugin configuration"
+)]
+pub struct ResolvedFlussSinkConfig {
+    pub fluss: FlussConfig,
+    pub request_timeout: Duration,
+    pub target_database: String,
+    pub target_table: String,
+    pub auto_create_table: bool,
+    pub include_metadata: bool,
+    pub include_checksum: bool,
+    pub include_origin_timestamp: bool,
+    pub payload_format: PayloadFormat,
+    pub dynamic_routing: bool,
+    pub dynamic_route_field: String,
     /// `None` allows every database.
-    pub(crate) allowed_databases: Option<HashSet<String>>,
-    pub(crate) max_tables: usize,
-    pub(crate) tables: HashMap<String, TableConfig>,
-    pub(crate) verbose_logging: bool,
+    pub allowed_databases: Option<HashSet<String>>,
+    pub max_tables: usize,
+    pub tables: HashMap<String, TableConfig>,
+    pub verbose_logging: bool,
 }
 
 impl Default for ResolvedFlussSinkConfig {

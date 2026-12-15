@@ -15,6 +15,17 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Fluss sink delivery tests against a Fluss cluster in Docker.
+
+#![expect(
+    unused_results,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::shadow_unrelated,
+    clippy::significant_drop_tightening,
+    reason = "Test helpers stop on setup errors, read Fluss tables while holding them, and check delivery at the backend"
+)]
+
 mod fixtures;
 mod fluss_sink;
 

@@ -17,7 +17,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use arrow::{
@@ -39,7 +39,7 @@ use crate::{
 };
 
 #[derive(Debug, Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error(transparent)]
     Writer(#[from] writer::WriterError),
     #[error("Sampling has failed for messages. Can not create arrow schema because of [{reason}]")]
@@ -72,20 +72,20 @@ pub(crate) enum Error {
 }
 
 #[derive(Debug)]
-pub(crate) struct SchemaEntry {
-    pub(crate) arrow_schema: Arc<Schema>,
-    pub(crate) table_descriptor: TableDescriptor,
+pub struct SchemaEntry {
+    pub arrow_schema: Arc<Schema>,
+    pub table_descriptor: TableDescriptor,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct SchemaCatalog {
+pub struct SchemaCatalog {
     connector_id: u32,
     table_to_entry: Mutex<HashMap<TablePath, Arc<SchemaEntry>>>,
     table_config: HashMap<String, TableConfig>,
 }
 
 impl SchemaCatalog {
-    pub(crate) fn new(connector_id: u32, table_config: HashMap<String, TableConfig>) -> Self {
+    pub fn new(connector_id: u32, table_config: HashMap<String, TableConfig>) -> Self {
         Self {
             connector_id,
             table_to_entry: Mutex::default(),
@@ -93,10 +93,10 @@ impl SchemaCatalog {
         }
     }
 
-    pub(crate) fn get_schema_entry(&self, table: &TablePath) -> Option<Arc<SchemaEntry>> {
+    pub fn get_schema_entry(&self, table: &TablePath) -> Option<Arc<SchemaEntry>> {
         self.table_to_entry
             .lock()
-            .expect("schema catalog mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(table)
             .cloned()
     }
@@ -122,7 +122,7 @@ impl SchemaCatalog {
         Ok(entry)
     }
 
-    pub(crate) async fn load_from_table(
+    pub async fn load_from_table(
         &self,
         table: &TablePath,
         writer: &impl TableWriter,
@@ -138,27 +138,29 @@ impl SchemaCatalog {
     }
 
     fn store(&self, table: &TablePath, entry: Arc<SchemaEntry>) {
-        self.table_to_entry
+        let _: Option<_> = self
+            .table_to_entry
             .lock()
-            .expect("schema catalog mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(table.to_owned(), entry);
     }
 
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.table_to_entry
             .lock()
-            .expect("schema catalog mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
 
-    pub(crate) fn evict(&self, table: &TablePath) {
-        self.table_to_entry
+    pub fn evict(&self, table: &TablePath) {
+        let _: Option<_> = self
+            .table_to_entry
             .lock()
-            .expect("schema catalog mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(table);
     }
 
-    pub(crate) async fn infer_and_create_table(
+    pub async fn infer_and_create_table(
         &self,
         table: &TablePath,
         messages: &[ConsumedMessage],
@@ -169,7 +171,7 @@ impl SchemaCatalog {
             reason: err.to_string(),
         };
         let schema = sample_and_infer_schema(messages)
-            .and_then(|schema| drop_null_fields(self.connector_id, schema, table))
+            .and_then(|schema| drop_null_fields(self.connector_id, &schema, table))
             .map_err(infer_failed)?;
         let table_descriptor =
             table_descriptor_from_schema(&schema, table, self.table_config.get(&table.to_string()))
@@ -252,7 +254,11 @@ fn schema_to_row_type(schema: &Schema, table: &TablePath) -> Result<RowType, Err
         })
 }
 
-fn drop_null_fields(connector_id: u32, schema: Schema, table: &TablePath) -> Result<Schema, Error> {
+fn drop_null_fields(
+    connector_id: u32,
+    schema: &Schema,
+    table: &TablePath,
+) -> Result<Schema, Error> {
     let (null_fields, fields): (Vec<_>, Vec<_>) = schema
         .fields()
         .iter()
@@ -280,6 +286,10 @@ fn drop_null_fields(connector_id: u32, schema: Schema, table: &TablePath) -> Res
     Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only Null and the nested types that can contain it need a check"
+)]
 fn contains_null_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::Null => true,
@@ -294,6 +304,10 @@ fn contains_null_type(data_type: &DataType) -> bool {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Schema inference supports only JSON payloads"
+)]
 fn sample_and_infer_schema(messages: &[ConsumedMessage]) -> Result<Schema, Error> {
     let sampler = messages.iter().map(|message| {
         let id = message.id;
@@ -314,6 +328,11 @@ fn sample_and_infer_schema(messages: &[ConsumedMessage]) -> Result<Schema, Error
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::unused_async_trait_impl,
+    reason = "Mock writers answer without awaiting and tests ignore the descriptors they replace"
+)]
 mod tests {
     use std::{
         collections::HashMap,

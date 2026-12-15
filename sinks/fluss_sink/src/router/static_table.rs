@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use fluss::metadata::{TableDescriptor, TablePath};
 use iggy_connector_sdk::{ConsumedMessage, MessagesMetadata, TopicMetadata};
@@ -41,7 +41,7 @@ struct StaticTable {
 }
 
 #[derive(Debug)]
-pub(crate) struct StaticTableRouter {
+pub struct StaticTableRouter {
     connector_id: u32,
     table_path: TablePath,
     auto_create_table: bool,
@@ -52,7 +52,7 @@ pub(crate) struct StaticTableRouter {
 }
 
 impl StaticTableRouter {
-    pub(crate) fn new(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Self {
+    pub fn new(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Self {
         let table_path =
             TablePath::new(config.target_database.clone(), config.target_table.clone());
         let table_config = config.tables.get(&table_path.to_string()).cloned();
@@ -117,20 +117,20 @@ impl StaticTableRouter {
         })?;
 
         let table = Arc::new(StaticTable { layout, entry });
-        *self.table.lock().expect("table cache is poisoned") = Some(Arc::clone(&table));
+        *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&table));
         Ok(table)
     }
 
     fn evict_table(&self) {
-        *self.table.lock().expect("table cache is poisoned") = None;
+        *self.table.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    pub(crate) async fn init(&self, writer: &impl TableWriter) -> Result<(), Error> {
-        self.cache_table(writer).await?;
+    pub async fn init(&self, writer: &impl TableWriter) -> Result<(), Error> {
+        let _: Arc<_> = self.cache_table(writer).await?;
         Ok(())
     }
 
-    pub(crate) async fn route(
+    pub async fn route(
         &self,
         writer: &impl TableWriter,
         topic_metadata: &TopicMetadata,
@@ -147,7 +147,11 @@ impl StaticTableRouter {
         let message_count = messages.len();
 
         let mut stat = Stat::default();
-        let cached_table = self.table.lock().expect("table cache is poisoned").clone();
+        let cached_table = self
+            .table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let table = match cached_table {
             Some(table) => table,
             None => match self.cache_table(writer).await {
@@ -244,6 +248,13 @@ impl StaticTableRouter {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unused_async_trait_impl,
+    clippy::cast_possible_truncation,
+    clippy::significant_drop_tightening,
+    clippy::shadow_unrelated,
+    reason = "Mock writers answer without awaiting and record calls under a lock, and test message IDs are small"
+)]
 mod tests {
     use std::sync::Mutex;
 
@@ -682,7 +693,7 @@ mod tests {
 
         assert!(matches!(error, RouterError::WriterError { .. }));
         assert_eq!(stat.errors, 1);
-        assert!(writer.evicted_writers().is_empty());
+        assert_eq!(writer.evicted_writers(), Vec::<TablePath>::new());
     }
 
     #[test]
@@ -699,7 +710,7 @@ mod tests {
             vec![message(101)],
         ));
         assert!(last_error.is_none());
-        assert!(writer.evicted_writers().is_empty());
+        assert_eq!(writer.evicted_writers(), Vec::<TablePath>::new());
 
         writer.drop_table(&router.table_path);
         let RouteOutcome { stat, last_error } = run_async(router.route(
@@ -714,6 +725,6 @@ mod tests {
             last_error,
             Some(RouterError::WriterError(WriterError::TableNotFound { .. }))
         ));
-        assert_eq!(writer.evicted_writers(), vec![router.table_path.clone()]);
+        assert_eq!(writer.evicted_writers(), vec![router.table_path]);
     }
 }

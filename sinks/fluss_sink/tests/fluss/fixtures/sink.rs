@@ -136,17 +136,17 @@ impl FlussSinkFixture {
         let table = connection
             .get_table(&table_path)
             .await
-            .map_err(|e| fixture_error(format!("Failed to get table: {}", e)))?;
+            .map_err(|e| fixture_error(format!("Failed to get table: {e}")))?;
 
         let log_scanner = table
             .new_scan()
             .create_log_scanner()
-            .map_err(|e| fixture_error(format!("Failed to create log scanner: {}", e)))?;
+            .map_err(|e| fixture_error(format!("Failed to create log scanner: {e}")))?;
 
         log_scanner
             .subscribe(0, EARLIEST_OFFSET)
             .await
-            .map_err(|e| fixture_error(format!("Failed to subscribe to log scanner: {}", e)))?;
+            .map_err(|e| fixture_error(format!("Failed to subscribe to log scanner: {e}")))?;
 
         let deadline = Instant::now() + Duration::from_secs(timeout);
         poll_log_rows(&log_scanner, expected_row_count, deadline).await
@@ -156,11 +156,11 @@ impl FlussSinkFixture {
         let connection = self.get_fluss_connection().await?;
         let admin = connection
             .get_admin()
-            .map_err(|e| fixture_error(format!("Error getting Fluss admin instance {}", e)))?;
+            .map_err(|e| fixture_error(format!("Error getting Fluss admin instance {e}")))?;
         let exists = admin
             .table_exists(&self.test_table_path())
             .await
-            .map_err(|e| fixture_error(format!("Error checking if table exists {}", e)))?;
+            .map_err(|e| fixture_error(format!("Error checking if table exists {e}")))?;
         Ok(exists)
     }
 
@@ -172,20 +172,16 @@ impl FlussSinkFixture {
                 Ok(Ok(false)) => {}
                 Ok(Ok(true)) => return Ok(()),
                 Ok(Err(e)) => {
-                    return Err(fixture_error(
-                        format!("Checking the table has failed with: {}", e).to_string(),
-                    ));
+                    return Err(fixture_error(format!(
+                        "Checking the table has failed with: {e}"
+                    )));
                 }
                 Err(_) => {
-                    return Err(fixture_error(
-                        format!(
-                            "Test table was not created within the timeout of {}s",
-                            timeout
-                        )
-                        .to_string(),
-                    ));
+                    return Err(fixture_error(format!(
+                        "Test table was not created within the timeout of {timeout}s"
+                    )));
                 }
-            };
+            }
 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
