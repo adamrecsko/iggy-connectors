@@ -121,7 +121,11 @@ impl MultiTableRouter {
         }
 
         Ok(
-            match self.schema_catalog.load_from_table(table, writer).await? {
+            match self
+                .schema_catalog
+                .load_from_table(table, writer, &self.row_operations())
+                .await?
+            {
                 Some(schema) => schema,
                 None if self.auto_create_table => {
                     self.schema_catalog
@@ -384,7 +388,7 @@ mod tests {
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
-    use fluss::metadata::{TableDescriptor, TablePath};
+    use fluss::metadata::{Column, DataTypes, TableDescriptor, TablePath};
     use iggy_connector_sdk::{ConsumedMessage, Payload, Schema as IggySchema};
 
     use super::{
@@ -395,6 +399,7 @@ mod tests {
         ResolvedFlussSinkConfig,
         config::TableConfig,
         router::RouteOutcome,
+        schema_catalog,
         writer::{RowOperations, Stat, TableWriter, WriterError},
     };
 
@@ -1056,6 +1061,86 @@ mod tests {
             writes[0].row_operations,
             RowOperations::FromColumn("change".into())
         );
+    }
+
+    fn keyed_table(with_operation_column: bool) -> TableDescriptor {
+        let mut columns = vec![Column::new("id", DataTypes::string().as_non_nullable())];
+        if with_operation_column {
+            columns.push(Column::new("op", DataTypes::string()));
+        }
+        let schema = fluss::metadata::Schema::builder()
+            .with_columns(columns)
+            .primary_key(vec!["id".to_owned()])
+            .expect("Primary key should be valid")
+            .build()
+            .expect("Fluss schema should build");
+        TableDescriptor::builder()
+            .schema(schema)
+            .build()
+            .expect("Table descriptor should build")
+    }
+
+    #[test]
+    fn given_existing_table_without_operation_column_when_routing_should_not_hold_a_table_slot() {
+        let config = ResolvedFlussSinkConfig {
+            max_tables: 1,
+            ..auto_create_config()
+        };
+        let router = MultiTableRouter::new(1, &config);
+        let writer = RecordingWriter::default();
+        writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .insert(TablePath::new("fluss", "broken"), keyed_table(false));
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![json_message(
+                1,
+                r#"{"table":"fluss.broken","id":"1","op":"u"}"#,
+            )],
+        ));
+        assert_eq!((stat.written, stat.errors), (0, 1));
+        assert!(matches!(
+            last_error,
+            Some(Error::SchemaCatalog(schema_catalog::Error::Writer(
+                WriterError::MissingOperationColumn { .. }
+            )))
+        ));
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![json_message(2, r#"{"table":"fluss.orders","id":2}"#)],
+        ));
+        assert_eq!((stat.written, stat.errors), (1, 0));
+        assert!(last_error.is_none());
+    }
+
+    #[test]
+    fn given_repaired_table_when_routing_again_should_write_to_it() {
+        let router = MultiTableRouter::new(1, &auto_create_config());
+        let writer = RecordingWriter::default();
+        let table = TablePath::new("fluss", "orders");
+        let message = |id| json_message(id, r#"{"table":"fluss.orders","id":"1","op":"u"}"#);
+        writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .insert(table.clone(), keyed_table(false));
+
+        let RouteOutcome { stat, .. } = run_async(router.route(&writer, vec![message(1)]));
+        assert_eq!((stat.written, stat.errors), (0, 1));
+
+        writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .insert(table, keyed_table(true));
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(&writer, vec![message(2)]));
+        assert_eq!((stat.written, stat.errors), (1, 0));
+        assert!(last_error.is_none());
     }
 
     #[test]

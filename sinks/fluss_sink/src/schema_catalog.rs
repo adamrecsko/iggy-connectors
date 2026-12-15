@@ -109,6 +109,7 @@ impl SchemaCatalog {
         &self,
         table: &TablePath,
         table_descriptor: TableDescriptor,
+        row_operations: &RowOperations,
     ) -> Result<Arc<SchemaEntry>, Error> {
         let row_type = table_descriptor.schema().row_type();
 
@@ -117,6 +118,10 @@ impl SchemaCatalog {
                 reason: error.to_string(),
             }
         })?;
+        // A cached table is never loaded again, so one the writer would refuse must stay out of
+        // the cache. Otherwise it keeps failing after the table is repaired and holds a
+        // max_tables slot.
+        row_operations.ensure_supported(table, &table_descriptor, &schema)?;
 
         let entry = Arc::new(SchemaEntry {
             arrow_schema: schema,
@@ -130,6 +135,7 @@ impl SchemaCatalog {
         &self,
         table: &TablePath,
         writer: &impl TableWriter,
+        row_operations: &RowOperations,
     ) -> Result<Option<Arc<SchemaEntry>>, Error> {
         let descriptor = match writer.get_table_descriptor(table).await {
             Ok(descriptor) => descriptor,
@@ -137,7 +143,7 @@ impl SchemaCatalog {
             Err(error) => return Err(error.into()),
         };
 
-        let entry = self.load_from_table_descriptor(table, descriptor)?;
+        let entry = self.load_from_table_descriptor(table, descriptor, row_operations)?;
         Ok(Some(entry))
     }
 
@@ -187,7 +193,7 @@ impl SchemaCatalog {
             .create_table_if_not_exists(table, &table_descriptor)
             .await?;
 
-        self.load_from_table(table, writer)
+        self.load_from_table(table, writer, row_operations)
             .await?
             .ok_or_else(|| Error::TableMissingAfterCreate {
                 table_path: table.to_owned(),
@@ -438,7 +444,7 @@ mod tests {
         let catalog = SchemaCatalog::default();
 
         let loaded_entry = catalog
-            .load_from_table_descriptor(&table, table_descriptor)
+            .load_from_table_descriptor(&table, table_descriptor, &RowOperations::UpsertAll)
             .expect("Schema entry should load");
         let cached_entry = catalog
             .get_schema_entry(&table)
@@ -500,8 +506,12 @@ mod tests {
         let catalog = SchemaCatalog::default();
         let table = TablePath::new("fluss", "orders");
 
-        let entry = run_async(catalog.load_from_table(&table, &RecordingWriter::default()))
-            .expect("Missing table should not fail");
+        let entry = run_async(catalog.load_from_table(
+            &table,
+            &RecordingWriter::default(),
+            &RowOperations::UpsertAll,
+        ))
+        .expect("Missing table should not fail");
 
         assert!(entry.is_none());
         assert!(catalog.get_schema_entry(&table).is_none());
@@ -516,12 +526,98 @@ mod tests {
             ..RecordingWriter::default()
         };
 
-        let error = run_async(catalog.load_from_table(&table, &writer))
+        let error = run_async(catalog.load_from_table(&table, &writer, &RowOperations::UpsertAll))
             .expect_err("Writer failure should propagate");
 
         assert!(matches!(
             error,
             Error::Writer(WriterError::ConnectionNotInitialized)
+        ));
+    }
+
+    fn existing_keyed_table(
+        table: &TablePath,
+        fields: Vec<Field>,
+        primary_keys: &[&str],
+    ) -> RecordingWriter {
+        let table_config = TableConfig {
+            primary_keys: Some(primary_keys.iter().map(|&key| key.to_owned()).collect()),
+            ..TableConfig::default()
+        };
+        let table_descriptor =
+            table_descriptor_from_schema(&Schema::new(fields), table, Some(&table_config))
+                .expect("Table descriptor should build");
+        RecordingWriter {
+            existing: Mutex::new(HashMap::from([(table.clone(), table_descriptor)])),
+            ..RecordingWriter::default()
+        }
+    }
+
+    fn load_refused_table(fields: Vec<Field>, primary_keys: &[&str]) -> WriterError {
+        let table = TablePath::new("fluss", "orders");
+        let catalog = SchemaCatalog::default();
+        let writer = existing_keyed_table(&table, fields, primary_keys);
+
+        let error = run_async(catalog.load_from_table(
+            &table,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("A table the writer refuses should not load");
+
+        assert!(catalog.get_schema_entry(&table).is_none());
+        assert_eq!(catalog.len(), 0);
+        let Error::Writer(source) = error else {
+            panic!("Expected a writer error, got {error:?}");
+        };
+        source
+    }
+
+    #[test]
+    fn given_existing_table_without_string_operation_column_when_loading_should_not_cache_it() {
+        let id = Field::new("id", DataType::Utf8, false);
+        let numeric_op = Field::new("op", DataType::Int64, true);
+
+        for fields in [vec![id.clone()], vec![id, numeric_op]] {
+            assert!(matches!(
+                load_refused_table(fields, &["id"]),
+                WriterError::MissingOperationColumn { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn given_existing_table_with_operation_column_in_key_when_loading_should_not_cache_it() {
+        let fields = vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("op", DataType::Utf8, false),
+        ];
+
+        assert!(matches!(
+            load_refused_table(fields, &["id", "op"]),
+            WriterError::OperationColumnInPrimaryKey { .. }
+        ));
+    }
+
+    #[test]
+    fn given_existing_keyed_table_without_operation_column_when_upserting_all_should_cache_it() {
+        let table = TablePath::new("fluss", "orders");
+        let catalog = SchemaCatalog::default();
+        let writer = existing_keyed_table(
+            &table,
+            vec![Field::new("id", DataType::Utf8, false)],
+            &["id"],
+        );
+
+        let entry = run_async(catalog.load_from_table(&table, &writer, &RowOperations::UpsertAll))
+            .expect("Static routing should load any table")
+            .expect("Table should exist");
+
+        assert!(Arc::ptr_eq(
+            &entry,
+            &catalog
+                .get_schema_entry(&table)
+                .expect("Table should be cached")
         ));
     }
 
