@@ -63,7 +63,7 @@ verbose_logging = false
 | `include_checksum` | bool | `true` | Add the checksum column to a created static table |
 | `include_origin_timestamp` | bool | `true` | Add the origin timestamp column to a created static table |
 | `payload_format` | string | `json` | Static payload column format: `bytea` (`BYTES`), `json` or `text` (`STRING`) |
-| `request_timeout_ms` | u64 | `30000` | Maximum time for a flush with its acknowledgements, a table lookup, or a table creation |
+| `request_timeout_ms` | u64 | `30000` | Maximum time for the connection bootstrap, a flush with its acknowledgements, a table lookup, or a table creation |
 | `writer_buffer_wait_timeout_ms` | u64 | `60000` | Maximum time to wait for writer buffer memory |
 | `verbose_logging` | bool | `false` | Log one info line per batch |
 
@@ -91,4 +91,4 @@ A message that the sink cannot convert or route is skipped. The other messages o
 
 The runtime commits Iggy offsets on read and does not replay a failed batch. See [sink guide](/docs/connectors/sinks/sink#sample-implementation). End-to-end at-least-once delivery is therefore not guaranteed. A failed flush can leave some rows of the batch stored in Fluss.
 
-If Fluss does not answer a write, a table lookup, or a table creation within `request_timeout_ms`, the batch fails with a connection error. Rows that the sink already sent can still be stored. If the writer buffer stays full for `writer_buffer_wait_timeout_ms`, the row fails and the batch returns an error.
+If Fluss does not answer a write, a table lookup, or a table creation within `request_timeout_ms`, the batch fails with a connection error. Rows that the sink already sent can still be stored. If the coordinator does not finish the connection bootstrap within `request_timeout_ms`, the sink fails to start. If the writer buffer stays full for `writer_buffer_wait_timeout_ms`, the row fails and the batch returns an error.
