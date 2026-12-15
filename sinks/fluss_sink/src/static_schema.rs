@@ -52,7 +52,7 @@ const TIMESTAMP_PRECISION: u32 = 6;
 const TIMESTAMP_TIMEZONE: &str = "UTC";
 
 #[derive(Debug, Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error(transparent)]
     Fluss(Box<FlussError>),
     #[error(
@@ -116,7 +116,7 @@ impl From<FlussError> for Error {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColumnKind {
+pub enum ColumnKind {
     MessageId,
     Checksum,
     MessageTimestamp,
@@ -128,7 +128,7 @@ pub(crate) enum ColumnKind {
 }
 
 impl ColumnKind {
-    pub(crate) fn name(&self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::MessageId => MESSAGE_ID_COLUMN_NAME,
             Self::Checksum => CHECKSUM_COLUMN_NAME,
@@ -143,7 +143,7 @@ impl ColumnKind {
 
     /// The Arrow type of the array that `StaticTableBatchBuilder::finish`
     /// builds for this column.
-    pub(crate) fn arrow_data_type(&self) -> DataType {
+    pub fn arrow_data_type(self) -> DataType {
         match self {
             Self::MessageId | Self::Stream | Self::Topic => DataType::Utf8,
             Self::Checksum | Self::MessageOffset => {
@@ -159,7 +159,7 @@ impl ColumnKind {
 
 impl From<ColumnKind> for Column {
     fn from(column: ColumnKind) -> Self {
-        let unsigned_64 = DataTypes::decimal(UNSIGNED_64_DECIMAL_PRECISION as u32, 0);
+        let unsigned_64 = DataTypes::decimal(u32::from(UNSIGNED_64_DECIMAL_PRECISION), 0);
         let timestamp = DataTypes::timestamp_ltz_with_precision(TIMESTAMP_PRECISION);
         let (data_type, comment) = match column {
             ColumnKind::MessageId => (DataTypes::string(), "Apache Iggy message ID"),
@@ -171,7 +171,7 @@ impl From<ColumnKind> for Column {
             ColumnKind::Topic => (DataTypes::string(), "Apache Iggy topic name"),
             ColumnKind::PartitionId => (DataTypes::bigint(), "Apache Iggy partition ID"),
         };
-        Column::new(column.name(), data_type).with_comment(comment)
+        Self::new(column.name(), data_type).with_comment(comment)
     }
 }
 
@@ -196,7 +196,7 @@ impl TryFrom<&Field> for ColumnKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TableColumn {
+pub enum TableColumn {
     Metadata(ColumnKind),
     Payload,
 }
@@ -216,13 +216,13 @@ impl TryFrom<&Field> for TableColumn {
 /// Column order of an existing static table, so batches match the table even
 /// when columns were added or reordered after it was created.
 #[derive(Debug)]
-pub(crate) struct StaticTableLayout {
+pub struct StaticTableLayout {
     schema: Arc<Schema>,
     columns: Vec<TableColumn>,
 }
 
 impl StaticTableLayout {
-    pub(crate) fn new(schema: Arc<Schema>, payload_format: PayloadFormat) -> Result<Self, Error> {
+    pub fn new(schema: Arc<Schema>, payload_format: PayloadFormat) -> Result<Self, Error> {
         let columns = schema
             .fields()
             .iter()
@@ -283,7 +283,7 @@ pub struct StaticTableBatchBuilder<'a> {
 }
 
 impl<'a> StaticTableBatchBuilder<'a> {
-    pub(crate) fn new(
+    pub fn new(
         payload_format: PayloadFormat,
         context: RowContext<'a>,
         layout: &'a StaticTableLayout,
@@ -326,7 +326,7 @@ impl<'a> StaticTableBatchBuilder<'a> {
         }
     }
 
-    pub(crate) fn append(&mut self, message: ConsumedMessage) -> Result<(), Error> {
+    pub fn append(&mut self, message: ConsumedMessage) -> Result<(), Error> {
         let ConsumedMessage {
             id: message_id,
             offset,
@@ -351,8 +351,9 @@ impl<'a> StaticTableBatchBuilder<'a> {
                     simd_json::to_string(&value)
                         .map_err(|source| Error::PayloadSerialization { message_id, source })?,
                 ),
-                Payload::Text(str) => self.payload_string_builder.append_value(str),
-                Payload::Proto(str) => self.payload_string_builder.append_value(str),
+                Payload::Text(text) | Payload::Proto(text) => {
+                    self.payload_string_builder.append_value(text);
+                }
                 Payload::Avro { .. } | Payload::Raw { .. } | Payload::FlatBuffer { .. } => {
                     return Err(Error::PayloadFormatNotSupported {
                         message_id,
@@ -360,26 +361,24 @@ impl<'a> StaticTableBatchBuilder<'a> {
                     });
                 }
             },
-        };
+        }
 
         for column in &self.layout.columns {
             match column {
                 TableColumn::Metadata(ColumnKind::MessageId) => {
-                    write!(self.id_builder, "{message_id:032x}")
-                        .expect("writing into an in-memory Arrow string builder cannot fail");
-                    self.id_builder.append_value("");
+                    append_hex_message_id(&mut self.id_builder, message_id);
                 }
                 TableColumn::Metadata(ColumnKind::Checksum) => {
-                    self.checksum_builder.append_value(i128::from(checksum))
+                    self.checksum_builder.append_value(i128::from(checksum));
                 }
                 TableColumn::Metadata(ColumnKind::MessageOffset) => {
-                    self.message_offset_builder.append_value(i128::from(offset))
+                    self.message_offset_builder.append_value(i128::from(offset));
                 }
                 TableColumn::Metadata(ColumnKind::MessageTimestamp) => {
-                    self.message_timestamp_builder.append_value(timestamp)
+                    self.message_timestamp_builder.append_value(timestamp);
                 }
                 TableColumn::Metadata(ColumnKind::OriginTimestamp) => {
-                    self.origin_timestamp_builder.append_value(origin_timestamp)
+                    self.origin_timestamp_builder.append_value(origin_timestamp);
                 }
                 TableColumn::Metadata(
                     ColumnKind::Stream | ColumnKind::Topic | ColumnKind::PartitionId,
@@ -391,7 +390,7 @@ impl<'a> StaticTableBatchBuilder<'a> {
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self) -> Result<RecordBatch, Error> {
+    pub fn finish(&mut self) -> Result<RecordBatch, Error> {
         let mut cols: Vec<ArrayRef> = Vec::with_capacity(self.layout.columns.len());
 
         for column in &self.layout.columns {
@@ -443,21 +442,21 @@ pub struct StaticTableDescriptorBuilder<'a> {
 }
 
 impl<'a> StaticTableDescriptorBuilder<'a> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn with_table_config(mut self, table_config: &'a TableConfig) -> Self {
+    pub const fn with_table_config(mut self, table_config: &'a TableConfig) -> Self {
         self.table_config = Some(table_config);
         self
     }
 
-    pub(crate) fn with_extra_columns(mut self, extra_columns: &'a [ColumnKind]) -> Self {
+    pub const fn with_extra_columns(mut self, extra_columns: &'a [ColumnKind]) -> Self {
         self.extra_columns = extra_columns;
         self
     }
 
-    pub(crate) fn with_payload_format(mut self, payload_format: PayloadFormat) -> Self {
+    pub const fn with_payload_format(mut self, payload_format: PayloadFormat) -> Self {
         self.payload_format = payload_format;
         self
     }
@@ -489,7 +488,7 @@ impl<'a> StaticTableDescriptorBuilder<'a> {
         Ok(builder.build()?)
     }
 
-    pub(crate) fn build(self) -> Result<TableDescriptor, Error> {
+    pub fn build(self) -> Result<TableDescriptor, Error> {
         let schema = self.build_schema()?;
         let mut builder = TableDescriptor::builder()
             .comment("Stores Apache Iggy messages written by the Fluss sink connector")
@@ -512,7 +511,7 @@ fn to_timestamp(message_id: u128, field: &'static str, value: u64) -> Result<i64
     })
 }
 
-pub(crate) fn create_extra_columns(
+pub fn create_extra_columns(
     include_metadata: bool,
     include_checksum: bool,
     include_origin_timestamp: bool,
@@ -521,7 +520,7 @@ pub(crate) fn create_extra_columns(
 
     if include_checksum {
         columns.push(ColumnKind::Checksum);
-    };
+    }
 
     if include_metadata {
         columns.extend([
@@ -531,13 +530,24 @@ pub(crate) fn create_extra_columns(
             ColumnKind::Topic,
             ColumnKind::PartitionId,
         ]);
-    };
+    }
 
     if include_origin_timestamp {
         columns.push(ColumnKind::OriginTimestamp);
     }
 
     columns
+}
+
+/// Writes the hex digits straight into the builder, so no `String` is allocated per message.
+#[expect(
+    clippy::expect_used,
+    reason = "Writing into an in-memory Arrow string builder cannot fail"
+)]
+fn append_hex_message_id(builder: &mut StringBuilder, message_id: u128) {
+    write!(builder, "{message_id:032x}")
+        .expect("writing into an in-memory Arrow string builder cannot fail");
+    builder.append_value("");
 }
 
 #[cfg(test)]
@@ -736,8 +746,8 @@ mod tests {
         assert_eq!(
             origin_timestamps.iter().collect::<Vec<_>>(),
             vec![
-                Some(ORIGIN_TIMESTAMP as i64),
-                Some(ORIGIN_TIMESTAMP as i64 + 1),
+                Some(i64::try_from(ORIGIN_TIMESTAMP).unwrap()),
+                Some(i64::try_from(ORIGIN_TIMESTAMP + 1).unwrap()),
             ]
         );
 
@@ -1064,13 +1074,13 @@ mod tests {
                     .with_id(0),
                 Column::new(
                     CHECKSUM_COLUMN_NAME,
-                    DataTypes::decimal(UNSIGNED_64_DECIMAL_PRECISION as u32, 0),
+                    DataTypes::decimal(u32::from(UNSIGNED_64_DECIMAL_PRECISION), 0),
                 )
                 .with_comment("Apache Iggy message checksum")
                 .with_id(1),
                 Column::new(
                     MESSAGE_OFFSET_COLUMN_NAME,
-                    DataTypes::decimal(UNSIGNED_64_DECIMAL_PRECISION as u32, 0),
+                    DataTypes::decimal(u32::from(UNSIGNED_64_DECIMAL_PRECISION), 0),
                 )
                 .with_comment("Apache Iggy message offset")
                 .with_id(2),
@@ -1156,7 +1166,7 @@ mod tests {
         assert_eq!(
             descriptor
                 .table_distribution()
-                .and_then(|distribution| distribution.bucket_count()),
+                .and_then(fluss::metadata::TableDistribution::bucket_count),
             Some(3)
         );
         assert_eq!(

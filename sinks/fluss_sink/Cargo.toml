@@ -33,8 +33,9 @@ publish = false
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-# fluss-rs 1.0.0 builds on arrow 59 while the workspace is on 58. Switch to
-# `arrow = { workspace = true }` once the workspace moves to 59.
+# fluss-rs 1.0.0 requires arrow 59 (>=59, <60), and its API takes and returns
+# arrow types, so the sink cannot use the workspace arrow 60. Switch to
+# `arrow = { workspace = true }` once a fluss-rs release supports arrow 60.
 arrow = "59.2.0"
 async-trait = { workspace = true }
 fluss-rs = { workspace = true }

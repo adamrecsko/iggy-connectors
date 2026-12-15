@@ -35,7 +35,7 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub(crate) struct MultiTableRouter {
+pub struct MultiTableRouter {
     connector_id: u32,
     schema_catalog: SchemaCatalog,
     auto_create_table: bool,
@@ -45,8 +45,8 @@ pub(crate) struct MultiTableRouter {
 }
 
 impl MultiTableRouter {
-    pub(crate) fn new(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Self {
-        let schema_catalog = SchemaCatalog::new(connector_id, config.tables.to_owned());
+    pub fn new(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Self {
+        let schema_catalog = SchemaCatalog::new(connector_id, config.tables.clone());
 
         Self {
             connector_id,
@@ -104,7 +104,7 @@ impl MultiTableRouter {
         )
     }
 
-    pub(crate) async fn route(
+    pub async fn route(
         &self,
         writer: &impl TableWriter,
         messages: Vec<ConsumedMessage>,
@@ -112,11 +112,11 @@ impl MultiTableRouter {
         let (partitioned_messages, mut outcome) =
             partition_messages_by_route_key(self.connector_id, messages, &self.route_key);
 
-        for (table, messages) in partitioned_messages {
+        for (table, table_messages) in partitioned_messages {
             let maybe_entry = self
-                .resolve_schema_entry(&table, writer, messages.as_slice())
+                .resolve_schema_entry(&table, writer, table_messages.as_slice())
                 .await;
-            let message_count = messages.len();
+            let message_count = table_messages.len();
 
             let entry = match maybe_entry {
                 Ok(entry) => entry,
@@ -131,7 +131,7 @@ impl MultiTableRouter {
                 }
             };
 
-            let batch = match to_record_batch(&messages, Arc::clone(&entry.arrow_schema)) {
+            let batch = match to_record_batch(&table_messages, Arc::clone(&entry.arrow_schema)) {
                 Ok(batch) => batch,
                 Err(error) => {
                     outcome.stat.errors += message_count as u64;
@@ -181,6 +181,10 @@ impl MultiTableRouter {
     }
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "The multi-table router supports only JSON payloads"
+)]
 fn to_record_batch(
     messages: &[ConsumedMessage],
     schema: Arc<Schema>,
@@ -241,6 +245,10 @@ fn to_table_path(route: &str) -> Result<TablePath, Error> {
     Ok(TablePath::new(database, table_name))
 }
 
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "The route key can only be read from a JSON payload"
+)]
 fn extract_string_field<'a>(
     message: &'a ConsumedMessage,
     route_key: &str,
@@ -293,20 +301,23 @@ fn partition_messages_by_route_key(
             group.push(message);
         } else {
             let route = route.to_owned();
-            by_route.insert(route, vec![message]);
+            let _: Option<_> = by_route.insert(route, vec![message]);
         }
     }
 
     let mut by_table = HashMap::<TablePath, Vec<ConsumedMessage>>::with_capacity(by_route.len());
-    for (route, messages) in by_route {
+    for (route, route_messages) in by_route {
         match to_table_path(&route) {
-            Ok(table_path) => by_table.entry(table_path).or_default().extend(messages),
+            Ok(table_path) => by_table
+                .entry(table_path)
+                .or_default()
+                .extend(route_messages),
             Err(error) => {
-                outcome.stat.errors += messages.len() as u64;
+                outcome.stat.errors += route_messages.len() as u64;
                 warn!(
                     "Fluss sink ID {}: Skipping {} messages because route '{route}' is not a valid table path: {error}",
                     connector_id,
-                    messages.len()
+                    route_messages.len()
                 );
                 outcome.last_error = Some(error);
             }
@@ -317,6 +328,13 @@ fn partition_messages_by_route_key(
 }
 
 #[cfg(test)]
+#[expect(
+    unused_results,
+    clippy::unused_async_trait_impl,
+    clippy::similar_names,
+    clippy::shadow_unrelated,
+    reason = "Mock writers answer without awaiting, and cases reuse setup names and ignore routing results they do not check"
+)]
 mod tests {
     use std::{
         collections::{HashMap, HashSet},

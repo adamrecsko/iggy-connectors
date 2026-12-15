@@ -24,27 +24,27 @@ use thiserror::Error;
 
 use crate::{ResolvedFlussSinkConfig, schema_catalog, writer};
 
-pub(crate) use multi_table::MultiTableRouter;
-pub(crate) use static_table::StaticTableRouter;
+pub use multi_table::MultiTableRouter;
+pub use static_table::StaticTableRouter;
 
 #[derive(Debug)]
-pub(crate) enum Router {
+pub enum Router {
     StaticTable(StaticTableRouter),
     MultiTable(MultiTableRouter),
 }
 
 impl Router {
-    pub(crate) fn from_config(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Router {
+    pub fn from_config(connector_id: u32, config: &ResolvedFlussSinkConfig) -> Self {
         if config.dynamic_routing {
-            Router::MultiTable(MultiTableRouter::new(connector_id, config))
+            Self::MultiTable(MultiTableRouter::new(connector_id, config))
         } else {
-            Router::StaticTable(StaticTableRouter::new(connector_id, config))
+            Self::StaticTable(StaticTableRouter::new(connector_id, config))
         }
     }
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error("Failed to init router because: [{reason}]")]
     Init { reason: String },
     #[error(transparent)]
@@ -86,12 +86,16 @@ impl From<writer::WriterError> for Error {
 }
 
 impl From<schema_catalog::Error> for Error {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "Only a failed inference maps to its own router error, the rest are wrapped"
+    )]
     fn from(value: schema_catalog::Error) -> Self {
         match value {
             schema_catalog::Error::InferSchemaFailed { table_path, reason } => {
                 Self::FailedToResolveSchema { table_path, reason }
             }
-            _ => Error::SchemaCatalog(value),
+            _ => Self::SchemaCatalog(value),
         }
     }
 }
@@ -115,9 +119,9 @@ impl From<Error> for ConnectorError {
     }
 }
 
-pub(crate) struct RouteOutcome {
-    pub(crate) stat: writer::Stat,
-    pub(crate) last_error: Option<Error>,
+pub struct RouteOutcome {
+    pub stat: writer::Stat,
+    pub last_error: Option<Error>,
 }
 
 #[cfg(test)]

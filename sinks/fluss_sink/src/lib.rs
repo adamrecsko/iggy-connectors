@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+//! Writes Iggy messages to Apache Fluss tables, either to one static table or to a table
+//! selected from each JSON payload.
+
 use async_trait::async_trait;
 use iggy_connector_sdk::{
     ConsumedMessage, Error, MessagesMetadata, Sink, TopicMetadata, sink_connector,
@@ -44,6 +47,7 @@ struct State {
     messages_processed: u64,
 }
 
+/// The Fluss sink plugin that the connector runtime loads.
 #[derive(Debug)]
 pub struct FlussSink {
     id: u32,
@@ -54,6 +58,8 @@ pub struct FlussSink {
 }
 
 impl FlussSink {
+    /// Creates the sink. It connects to Fluss only in `open`.
+    #[must_use]
     pub fn new(id: u32, config: FlussSinkConfig) -> Self {
         let config = ResolvedFlussSinkConfig::from(config);
         let verbose = config.verbose_logging;
@@ -124,20 +130,18 @@ impl Sink for FlussSink {
             state.messages_processed += stat.written;
         }
 
-        match last_error {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
-        }
+        last_error.map_or(Ok(()), |error| Err(error.into()))
     }
 
     async fn close(&mut self) -> Result<(), Error> {
-        {
+        let (messages_processed, insertion_errors) = {
             let state = self.state.lock().await;
-            info!(
-                "Fluss sink ID: {} processed {} messages with {} errors",
-                self.id, state.messages_processed, state.insertion_errors
-            );
-        }
+            (state.messages_processed, state.insertion_errors)
+        };
+        info!(
+            "Fluss sink ID: {} processed {messages_processed} messages with {insertion_errors} errors",
+            self.id
+        );
         self.writer.close().await.map_err(Into::into)
     }
 }

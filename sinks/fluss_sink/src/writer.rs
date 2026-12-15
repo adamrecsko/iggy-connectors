@@ -20,7 +20,7 @@ use std::{
     fmt::{self},
     ops::AddAssign,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -52,7 +52,7 @@ const UPSERT_OPERATION: &str = "u";
 const DELETE_OPERATION: &str = "d";
 
 #[derive(Debug, Error)]
-pub(crate) enum WriterError {
+pub enum WriterError {
     #[error("Fluss connection is not initialized")]
     ConnectionNotInitialized,
     #[error("Failed to connect to Fluss: {source}")]
@@ -224,6 +224,10 @@ impl WriterError {
 
     /// A cached writer skips `get_table`, so a dropped table shows up only as a failed write.
     /// Reporting it as `TableNotFound` lets the router evict its schema and its writer.
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "Only write errors can report a dropped table, every other error passes through"
+    )]
     fn dropped_table_as_not_found(self) -> Self {
         match self {
             Self::AppendArrowBatch { table_path, source }
@@ -239,6 +243,10 @@ impl WriterError {
         }
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "Fluss errors outside the listed connection and configuration kinds are storage failures"
+    )]
     fn classify_source(source: &FlussError, message: String) -> ConnectorError {
         match source {
             FlussError::RowConvertError { .. } | FlussError::ArrowError { .. } => {
@@ -314,13 +322,13 @@ impl FromStr for RowOp {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowOperations {
+pub enum RowOperations {
     UpsertAll,
     FromColumn,
 }
 
 impl RowOperations {
-    pub(crate) fn supports(self, schema: &Schema) -> bool {
+    pub fn supports(self, schema: &Schema) -> bool {
         match self {
             Self::UpsertAll => true,
             Self::FromColumn => schema
@@ -349,13 +357,13 @@ impl RowOperations {
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stat {
-    pub(crate) errors: u64,
-    pub(crate) written: u64,
+pub struct Stat {
+    pub errors: u64,
+    pub written: u64,
 }
 
 impl Stat {
-    pub(crate) fn from_written(written: u64) -> Self {
+    pub const fn from_written(written: u64) -> Self {
         Self { errors: 0, written }
     }
 }
@@ -367,28 +375,28 @@ impl AddAssign for Stat {
     }
 }
 
-pub(crate) trait TableWriter {
+pub trait TableWriter: Sync {
     /// Returns the rows that Fluss acknowledged as written and the rows skipped for an unknown
     /// `op` as errors. Any failed row fails the call, and rows enqueued before the failure can
     /// still be stored. Log tables ignore `row_operations`.
-    async fn write_to_table(
+    fn write_to_table(
         &self,
         table_path: &TablePath,
         table_descriptor: &TableDescriptor,
         batch: RecordBatch,
         row_operations: RowOperations,
-    ) -> Result<Stat, WriterError>;
+    ) -> impl Future<Output = Result<Stat, WriterError>> + Send;
 
-    async fn create_table_if_not_exists(
+    fn create_table_if_not_exists(
         &self,
         table_path: &TablePath,
         table_descriptor: &TableDescriptor,
-    ) -> Result<(), WriterError>;
+    ) -> impl Future<Output = Result<(), WriterError>> + Send;
 
-    async fn get_table_descriptor(
+    fn get_table_descriptor(
         &self,
         table_path: &TablePath,
-    ) -> Result<TableDescriptor, WriterError>;
+    ) -> impl Future<Output = Result<TableDescriptor, WriterError>> + Send;
 
     fn evict_writer(&self, table_path: &TablePath);
 }
@@ -409,22 +417,24 @@ impl<W: Clone> TableWriterCache<W> {
     fn get(&self, table: &TablePath) -> Option<W> {
         self.cache
             .lock()
-            .expect("table writer mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(table)
             .cloned()
     }
 
     fn store(&self, table: &TablePath, entry: W) {
-        self.cache
+        let _: Option<_> = self
+            .cache
             .lock()
-            .expect("table writer mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(table.to_owned(), entry);
     }
 
     fn evict(&self, table: &TablePath) {
-        self.cache
+        let _: Option<_> = self
+            .cache
             .lock()
-            .expect("table writer mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(table);
     }
 }
@@ -454,7 +464,7 @@ impl FlussWriter {
         }
     }
 
-    pub(crate) async fn connect(&mut self) -> Result<(), WriterError> {
+    pub async fn connect(&mut self) -> Result<(), WriterError> {
         let config = self.config.fluss.clone();
         let connection =
             FlussConnection::new(config)
@@ -462,7 +472,7 @@ impl FlussWriter {
                 .map_err(|source| WriterError::Connect {
                     source: Box::new(source),
                 })?;
-        connection.get_or_create_writer_client().map_err(|source| {
+        let _: Arc<_> = connection.get_or_create_writer_client().map_err(|source| {
             WriterError::InvalidWriterConfig {
                 source: Box::new(source),
             }
@@ -471,7 +481,7 @@ impl FlussWriter {
         Ok(())
     }
 
-    pub(crate) async fn close(&mut self) -> Result<(), WriterError> {
+    pub async fn close(&mut self) -> Result<(), WriterError> {
         let connection = self
             .connection
             .take()
@@ -553,13 +563,14 @@ impl FlussWriter {
                 None => RowOp::Upsert,
                 Some(column) => {
                     let value = column.is_valid(i).then(|| column.value(i));
-                    match value.map(str::parse::<RowOp>) {
-                        Some(Ok(row_op)) => row_op,
-                        _ => {
-                            skipped_rows += 1;
-                            first_skipped.get_or_insert_with(|| (i, value.map(str::to_owned)));
-                            continue;
+                    if let Some(Ok(row_op)) = value.map(str::parse::<RowOp>) {
+                        row_op
+                    } else {
+                        skipped_rows += 1;
+                        if first_skipped.is_none() {
+                            first_skipped = Some((i, value.map(str::to_owned)));
                         }
+                        continue;
                     }
                 }
             };
@@ -575,9 +586,9 @@ impl FlussWriter {
                 }
             }
         }
-        if let Some((row, value)) = first_skipped {
+        if let Some((skipped_row, value)) = first_skipped {
             warn!(
-                "Fluss sink ID {}: Skipped {skipped_rows} rows for table '{table_path}' because op is not \"u\" or \"d\". First skipped row {row} has op {}",
+                "Fluss sink ID {}: Skipped {skipped_rows} rows for table '{table_path}' because op is not \"u\" or \"d\". First skipped row {skipped_row} has op {}",
                 self.connector_id,
                 value.map_or_else(|| "null".to_owned(), |value| format!("{value:?}"))
             );
@@ -603,6 +614,10 @@ impl FlussWriter {
         .await
     }
 
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "Only a missing table needs its own error, every other Fluss error fails the lookup"
+    )]
     async fn fetch_table(&self, table_path: &TablePath) -> Result<FlussTable<'_>, WriterError> {
         let connection = self.get_connection()?;
 
@@ -859,10 +874,7 @@ async fn finish_rows(
     enqueue_error: Option<WriterError>,
 ) -> Result<u64, WriterError> {
     let acknowledged = await_acknowledgements(table_path, pending).await;
-    match enqueue_error {
-        Some(error) => Err(error),
-        None => acknowledged,
-    }
+    enqueue_error.map_or(acknowledged, Err)
 }
 
 fn to_columnar_row(

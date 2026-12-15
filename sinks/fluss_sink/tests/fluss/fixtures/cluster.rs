@@ -101,11 +101,20 @@ impl Display for TabletServerProperties {
 }
 
 pub struct FlussCluster {
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Kept so the container stops only when the cluster drops"
+    )]
     zookeeper: ContainerAsync<GenericImage>,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Kept so the container stops only when the cluster drops"
+    )]
     coordinator_server: ContainerAsync<GenericImage>,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "Kept so the container stops only when the cluster drops"
+    )]
     tablet_server: ContainerAsync<GenericImage>,
     pub coordinator_address: String,
 }
@@ -282,7 +291,7 @@ async fn start_fluss_server(
 
 async fn configure_fluss_server(
     container: &ContainerAsync<GenericImage>,
-    properties: &impl Display,
+    properties: &(impl Display + Sync),
 ) -> Result<(), TestBinaryError> {
     container
         .exec(

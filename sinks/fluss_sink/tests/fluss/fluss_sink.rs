@@ -156,7 +156,8 @@ fn expected_timestamp(value: u64) -> TimestampLtz {
     let epoch_micros = i64::try_from(value).expect("Test timestamp should fit in i64");
     TimestampLtz::from_millis_nanos(
         epoch_micros / 1_000,
-        ((epoch_micros % 1_000) * 1_000) as i32,
+        i32::try_from((epoch_micros % 1_000) * 1_000)
+            .expect("Sub-millisecond nanos should fit in i32"),
     )
     .expect("Test timestamp should convert to Fluss TIMESTAMP_LTZ(6)")
 }
