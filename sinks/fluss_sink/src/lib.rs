@@ -81,6 +81,7 @@ impl FlussSink {
 #[async_trait]
 impl Sink for FlussSink {
     async fn open(&mut self) -> Result<(), Error> {
+        self.router.validate()?;
         self.writer.connect().await?;
         if let Router::StaticTable(router) = &mut self.router {
             router.init(&self.writer).await?;

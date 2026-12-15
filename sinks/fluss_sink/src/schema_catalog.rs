@@ -35,7 +35,7 @@ use tracing::warn;
 
 use crate::{
     config::TableConfig,
-    writer::{self, RowOperations, TableWriter, WriterError},
+    writer::{self, RowOperations, TableWriter},
 };
 
 #[derive(Debug, Error)]
@@ -165,6 +165,7 @@ impl SchemaCatalog {
         table: &TablePath,
         messages: &[ConsumedMessage],
         writer: &impl TableWriter,
+        row_operations: &RowOperations,
     ) -> Result<Arc<SchemaEntry>, Error> {
         let infer_failed = |err: Error| Error::InferSchemaFailed {
             table_path: table.to_owned(),
@@ -176,13 +177,9 @@ impl SchemaCatalog {
         let table_descriptor =
             table_descriptor_from_schema(&schema, table, self.table_config.get(&table.to_string()))
                 .map_err(infer_failed)?;
-        // Only the multi-table router infers tables, and it reads deletes from the op column. A
-        // table created without it would refuse every later write.
-        if table_descriptor.has_primary_key() && !RowOperations::FromColumn.supports(&schema) {
-            return Err(WriterError::MissingOperationColumn {
-                table_path: table.to_owned(),
-            }
-            .into());
+        // A primary-key table created without the operation column would refuse every later write.
+        if table_descriptor.has_primary_key() {
+            row_operations.ensure_supported(table, &schema)?;
         }
         writer
             .create_table_if_not_exists(table, &table_descriptor)
@@ -533,8 +530,13 @@ mod tests {
         let writer = RecordingWriter::default();
         let messages = [json_message(1, r#"{"id":1,"name":"first"}"#)];
 
-        let entry = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect("Table should be inferred and created");
+        let entry = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect("Table should be inferred and created");
         let cached = catalog
             .get_schema_entry(&table)
             .expect("Table should be cached");
@@ -565,8 +567,13 @@ mod tests {
             .insert(table.clone(), winner_descriptor.clone());
         let messages = [json_message(1, r#"{"id":1}"#)];
 
-        let entry = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect("Existing table should be loaded");
+        let entry = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect("Existing table should be loaded");
         let cached = catalog
             .get_schema_entry(&table)
             .expect("Table should be cached");
@@ -593,8 +600,13 @@ mod tests {
             r#"{"id":1,"note":null,"tags":[],"meta":{"source":null}}"#,
         )];
 
-        let entry = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect("Table should be created from the remaining fields");
+        let entry = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect("Table should be created from the remaining fields");
         let names = entry
             .arrow_schema
             .fields()
@@ -612,8 +624,13 @@ mod tests {
         let writer = RecordingWriter::default();
         let messages = [json_message(1, r#"{"note":null,"tags":[]}"#)];
 
-        let error = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect_err("Inference should fail without any typed field");
+        let error = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("Inference should fail without any typed field");
 
         assert!(matches!(
             error,
@@ -638,8 +655,13 @@ mod tests {
         let mut message = json_message(7, r#"{"id":7}"#);
         message.payload = iggy_connector_sdk::Payload::Text("not JSON".to_owned());
 
-        let error = run_async(catalog.infer_and_create_table(&table, &[message], &writer))
-            .expect_err("Inference should fail");
+        let error = run_async(catalog.infer_and_create_table(
+            &table,
+            &[message],
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("Inference should fail");
 
         assert!(
             matches!(error, Error::InferSchemaFailed { table_path, .. } if table_path == table)
@@ -670,8 +692,13 @@ mod tests {
         let writer = RecordingWriter::default();
         let messages = [json_message(1, r#"{"id":1}"#)];
 
-        let error = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect_err("Invalid primary key should prevent table creation");
+        let error = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("Invalid primary key should prevent table creation");
 
         assert!(
             matches!(error, Error::InferSchemaFailed { table_path, .. } if table_path == table)
@@ -702,12 +729,18 @@ mod tests {
         let writer = RecordingWriter::default();
         let messages = [json_message(1, r#"{"id":1}"#)];
 
-        let error = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect_err("Primary-key table without op should not be created");
+        let error = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("Primary-key table without op should not be created");
 
         assert!(matches!(
             error,
-            Error::Writer(WriterError::MissingOperationColumn { table_path }) if table_path == table
+            Error::Writer(WriterError::MissingOperationColumn { table_path, operation_column })
+                if table_path == table && &*operation_column == "op"
         ));
         assert!(
             writer
@@ -735,8 +768,13 @@ mod tests {
         let writer = RecordingWriter::default();
         let messages = [json_message(1, r#"{"id":1,"op":"u"}"#)];
 
-        let entry = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect("Primary-key table with op should be created");
+        let entry = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect("Primary-key table with op should be created");
 
         assert!(entry.table_descriptor.has_primary_key());
         assert!(entry.arrow_schema.field_with_name("op").is_ok());
@@ -752,8 +790,13 @@ mod tests {
         };
         let messages = [json_message(1, r#"{"id":1}"#)];
 
-        let error = run_async(catalog.infer_and_create_table(&table, &messages, &writer))
-            .expect_err("Create failure should propagate");
+        let error = run_async(catalog.infer_and_create_table(
+            &table,
+            &messages,
+            &writer,
+            &RowOperations::FromColumn("op".into()),
+        ))
+        .expect_err("Create failure should propagate");
 
         assert!(matches!(
             error,

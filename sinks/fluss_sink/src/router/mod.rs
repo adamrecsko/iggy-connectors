@@ -41,6 +41,15 @@ impl Router {
             Self::StaticTable(StaticTableRouter::new(connector_id, config))
         }
     }
+
+    /// Checks the routing settings that need no connection, so `open` can fail before it
+    /// reaches Fluss.
+    pub fn validate(&self) -> Result<(), Error> {
+        match self {
+            Self::StaticTable(_) => Ok(()),
+            Self::MultiTable(router) => router.validate(),
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -77,6 +86,12 @@ pub enum Error {
         table_path: TablePath,
         max_tables: usize,
     },
+    #[error(
+        "dynamic_route_field and operation_column are both \"{field}\", the route field cannot also select upsert or delete per row"
+    )]
+    RouteFieldIsOperationColumn { field: String },
+    #[error("operation_column must not be empty")]
+    EmptyOperationColumn,
 }
 
 impl From<writer::WriterError> for Error {
@@ -114,7 +129,9 @@ impl From<Error> for ConnectorError {
             | Error::FailedToExtractTablePath { .. }
             | Error::FailedToAddToRecordBatch { .. }
             | Error::DatabaseNotAllowed { .. } => Self::InvalidRecordValue(message),
-            Error::TableLimitReached { .. } => Self::InvalidConfigValue(message),
+            Error::TableLimitReached { .. }
+            | Error::RouteFieldIsOperationColumn { .. }
+            | Error::EmptyOperationColumn => Self::InvalidConfigValue(message),
         }
     }
 }
@@ -134,6 +151,74 @@ mod tests {
 
     use super::{Error, Router};
     use crate::{ResolvedFlussSinkConfig, schema_catalog, writer::WriterError};
+
+    fn dynamic_router(route_field: &str, operation_column: &str) -> Router {
+        Router::from_config(
+            1,
+            &ResolvedFlussSinkConfig {
+                dynamic_routing: true,
+                dynamic_route_field: route_field.to_owned(),
+                operation_column: operation_column.to_owned(),
+                ..ResolvedFlussSinkConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn given_route_field_equal_to_operation_column_when_validating_should_return_config_error() {
+        for (route_field, operation_column) in [("op", "op"), ("change", "change")] {
+            let error = dynamic_router(route_field, operation_column)
+                .validate()
+                .expect_err("The route field should not be the operation column");
+
+            assert!(matches!(
+                &error,
+                Error::RouteFieldIsOperationColumn { field } if field == route_field
+            ));
+            assert!(matches!(
+                ConnectorError::from(error),
+                ConnectorError::InvalidConfigValue(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn given_empty_operation_column_when_validating_should_return_config_error() {
+        let error = dynamic_router("table", "")
+            .validate()
+            .expect_err("An empty operation column should be refused");
+
+        assert!(matches!(error, Error::EmptyOperationColumn));
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::InvalidConfigValue(_)
+        ));
+    }
+
+    #[test]
+    fn given_distinct_route_field_and_operation_column_when_validating_should_accept() {
+        for (route_field, operation_column) in [("table", "op"), ("op", "change")] {
+            assert!(
+                dynamic_router(route_field, operation_column)
+                    .validate()
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn given_static_routing_when_validating_should_ignore_operation_column() {
+        let router = Router::from_config(
+            1,
+            &ResolvedFlussSinkConfig {
+                dynamic_route_field: "op".to_owned(),
+                operation_column: String::new(),
+                ..ResolvedFlussSinkConfig::default()
+            },
+        );
+
+        assert!(router.validate().is_ok());
+    }
 
     #[test]
     fn given_dynamic_routing_when_selecting_should_create_matching_router() {
