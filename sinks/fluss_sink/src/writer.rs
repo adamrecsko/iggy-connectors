@@ -61,6 +61,14 @@ pub enum WriterError {
         #[source]
         source: Box<FlussError>,
     },
+    #[error(
+        "Fluss at '{bootstrap_servers}' did not finish the bootstrap within {} ms",
+        timeout.as_millis()
+    )]
+    ConnectTimeout {
+        bootstrap_servers: String,
+        timeout: Duration,
+    },
     #[error("Unsupported Fluss sink configuration: {0}")]
     UnsupportedConfig(#[from] ConfigError),
     #[error("Invalid Fluss writer configuration: {source}")]
@@ -183,9 +191,9 @@ impl From<WriterError> for ConnectorError {
     fn from(error: WriterError) -> Self {
         let message = error.to_string();
         match error {
-            WriterError::ConnectionNotInitialized | WriterError::Connect { .. } => {
-                Self::InitError(message)
-            }
+            WriterError::ConnectionNotInitialized
+            | WriterError::Connect { .. }
+            | WriterError::ConnectTimeout { .. } => Self::InitError(message),
             WriterError::UnsupportedConfig(_) | WriterError::InvalidWriterConfig { .. } => {
                 Self::InvalidConfigValue(message)
             }
@@ -512,12 +520,22 @@ impl FlussWriter {
     pub async fn connect(&mut self) -> Result<(), WriterError> {
         validate_writer_config(&self.config.fluss)?;
         let config = self.config.fluss.clone();
-        let connection =
-            FlussConnection::new(config)
-                .await
-                .map_err(|source| WriterError::Connect {
-                    source: Box::new(source),
-                })?;
+        let timeout = self.config.request_timeout;
+        let connection = with_deadline(
+            timeout,
+            async {
+                FlussConnection::new(config)
+                    .await
+                    .map_err(|source| WriterError::Connect {
+                        source: Box::new(source),
+                    })
+            },
+            || WriterError::ConnectTimeout {
+                bootstrap_servers: self.config.fluss.bootstrap_servers.clone(),
+                timeout,
+            },
+        )
+        .await?;
         let _: Arc<_> = connection.get_or_create_writer_client().map_err(|source| {
             WriterError::InvalidWriterConfig {
                 source: Box::new(source),
@@ -881,23 +899,30 @@ impl TableWriter for FlussWriter {
     }
 }
 
-/// fluss-rs bounds only the connect call. A server that accepts the connection and never answers
-/// would otherwise block `consume` forever, with no error and no log line.
 async fn with_request_timeout<T>(
     timeout: Duration,
     operation: &'static str,
     table_path: &TablePath,
     request: impl Future<Output = Result<T, WriterError>>,
 ) -> Result<T, WriterError> {
+    with_deadline(timeout, request, || WriterError::RequestTimeout {
+        operation,
+        table_path: table_path.clone(),
+        timeout,
+    })
+    .await
+}
+
+/// fluss-rs bounds only the TCP connect. A server that accepts the connection and never answers
+/// would otherwise block `open` or `consume` forever, with no error and no log line.
+async fn with_deadline<T>(
+    timeout: Duration,
+    request: impl Future<Output = Result<T, WriterError>>,
+    timed_out: impl FnOnce() -> WriterError,
+) -> Result<T, WriterError> {
     tokio::time::timeout(timeout, request)
         .await
-        .unwrap_or_else(|_| {
-            Err(WriterError::RequestTimeout {
-                operation,
-                table_path: table_path.clone(),
-                timeout,
-            })
-        })
+        .unwrap_or_else(|_| Err(timed_out()))
 }
 
 async fn await_acknowledgements(
@@ -954,6 +979,7 @@ mod tests {
         metadata::{Column, DataTypes, TableDescriptor, TablePath},
     };
     use iggy_connector_sdk::Error as ConnectorError;
+    use tokio::net::TcpListener;
 
     use super::{
         FlussWriter, RowOp, RowOperations, Stat, TableWriterCache, UnknownRowOp, WRITE_REQUEST,
@@ -989,6 +1015,50 @@ mod tests {
         assert!(matches!(
             ConnectorError::from(error),
             ConnectorError::InvalidConfigValue(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_coordinator_that_never_answers_when_connecting_should_time_out() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("Test listener should bind");
+        let address = listener
+            .local_addr()
+            .expect("Test listener should have an address");
+        // Accepts every connection and keeps it open without ever replying.
+        let silent_coordinator = tokio::spawn(async move {
+            #[expect(
+                clippy::collection_is_never_read,
+                reason = "Holding the streams keeps the connections open without replying"
+            )]
+            let mut connections = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                connections.push(stream);
+            }
+        });
+        let mut config = ResolvedFlussSinkConfig::from(FlussSinkConfig {
+            bootstrap_servers: Some(address.to_string()),
+            ..FlussSinkConfig::default()
+        });
+        config.request_timeout = Duration::from_millis(200);
+        let mut writer = FlussWriter::new(1, config);
+
+        let error = writer
+            .connect()
+            .await
+            .expect_err("A silent coordinator should fail the connect");
+        silent_coordinator.abort();
+
+        assert!(matches!(
+            &error,
+            WriterError::ConnectTimeout { bootstrap_servers, timeout }
+                if *bootstrap_servers == address.to_string()
+                    && *timeout == Duration::from_millis(200)
+        ));
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::InitError(_)
         ));
     }
 

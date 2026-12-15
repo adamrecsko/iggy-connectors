@@ -140,7 +140,7 @@ unless Fluss is configured to create them automatically.
 | `writer_buffer_memory_size`               | usize  | `67108864`               | Total memory in bytes available for buffered write batches.                                                                              |
 | `writer_buffer_wait_timeout_ms`           | u64    | `60000`                  | Maximum time in milliseconds to wait for writer buffer memory. When the wait ends, the row fails and the batch returns an error.         |
 | `connect_timeout_ms`                      | u64    | `15000`                  | TCP connection timeout in milliseconds.                                                                                                  |
-| `request_timeout_ms`                      | u64    | `30000`                  | Maximum time in milliseconds for a flush with its acknowledgements, a table lookup, or a table creation.                                 |
+| `request_timeout_ms`                      | u64    | `30000`                  | Maximum time in milliseconds for the connection bootstrap, a flush with its acknowledgements, a table lookup, or a table creation.       |
 
 Idempotent writes require `writer_acks = "all"` or `"-1"`,
 `writer_retries > 0`, and
@@ -362,7 +362,9 @@ For each consumed batch, the sink converts messages into Arrow rows, opens an
 append or upsert writer for each destination table, and flushes queued writes.
 Message conversion and row-write errors are counted by the sink and logged.
 Any such error, a failed flush, or a request that exceeds `request_timeout_ms`
-returns an error for the batch. The sink reports its accumulated
+returns an error for the batch. If the Fluss coordinator does not finish the
+connection bootstrap within `request_timeout_ms`, the sink fails to start. The
+sink reports its accumulated
 processed and error counts when it closes, then closes the Fluss connection
 with a 30-second graceful shutdown timeout.
 
