@@ -38,7 +38,10 @@ use iggy_connector_sdk::Error as ConnectorError;
 use thiserror::Error;
 use tracing::warn;
 
-use crate::ResolvedFlussSinkConfig;
+use crate::{
+    ResolvedFlussSinkConfig,
+    config::{ConfigError, validate_writer_config},
+};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_REQUEST: &str = "write";
@@ -60,6 +63,8 @@ pub enum WriterError {
         #[source]
         source: Box<FlussError>,
     },
+    #[error("Unsupported Fluss sink configuration: {0}")]
+    UnsupportedConfig(#[from] ConfigError),
     #[error("Invalid Fluss writer configuration: {source}")]
     InvalidWriterConfig {
         #[source]
@@ -172,7 +177,9 @@ impl From<WriterError> for ConnectorError {
             WriterError::ConnectionNotInitialized | WriterError::Connect { .. } => {
                 Self::InitError(message)
             }
-            WriterError::InvalidWriterConfig { .. } => Self::InvalidConfigValue(message),
+            WriterError::UnsupportedConfig(_) | WriterError::InvalidWriterConfig { .. } => {
+                Self::InvalidConfigValue(message)
+            }
             WriterError::CloseConnection { .. } | WriterError::RequestTimeout { .. } => {
                 Self::Connection(message)
             }
@@ -465,6 +472,7 @@ impl FlussWriter {
     }
 
     pub async fn connect(&mut self) -> Result<(), WriterError> {
+        validate_writer_config(&self.config.fluss)?;
         let config = self.config.fluss.clone();
         let connection =
             FlussConnection::new(config)
@@ -909,11 +917,41 @@ mod tests {
     use iggy_connector_sdk::Error as ConnectorError;
 
     use super::{
-        RowOp, RowOperations, Stat, TableWriterCache, UnknownRowOp, WRITE_REQUEST, WriterError,
-        to_columnar_row, with_request_timeout,
+        FlussWriter, RowOp, RowOperations, Stat, TableWriterCache, UnknownRowOp, WRITE_REQUEST,
+        WriterError, to_columnar_row, with_request_timeout,
+    };
+    use crate::{
+        ResolvedFlussSinkConfig,
+        config::{ConfigError, FlussSinkConfig},
     };
 
     type ErrorConstructor = fn(String) -> ConnectorError;
+
+    #[tokio::test]
+    async fn given_unsupported_acks_when_connecting_should_fail_before_contacting_fluss() {
+        let config = ResolvedFlussSinkConfig::from(FlussSinkConfig {
+            bootstrap_servers: Some("unreachable.invalid:9123".to_owned()),
+            writer_acks: Some("2".to_owned()),
+            writer_enable_idempotence: Some(false),
+            ..FlussSinkConfig::default()
+        });
+        let mut writer = FlussWriter::new(1, config);
+
+        let error = writer
+            .connect()
+            .await
+            .expect_err("Unsupported acks should fail the connect");
+
+        assert!(matches!(
+            &error,
+            WriterError::UnsupportedConfig(ConfigError::UnsupportedWriterAcks { acks })
+                if acks == "2"
+        ));
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::InvalidConfigValue(_)
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn given_unanswered_request_when_timeout_elapses_should_return_connection_error() {
