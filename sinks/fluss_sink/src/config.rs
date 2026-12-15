@@ -322,12 +322,18 @@ impl From<FlussSinkConfig> for ResolvedFlussSinkConfig {
 pub enum ConfigError {
     #[error("writer_acks must be \"all\", \"-1\", \"0\" or \"1\", got \"{acks}\"")]
     UnsupportedWriterAcks { acks: String },
+    #[error(
+        "writer_retries is {retries}, which requires writer_enable_idempotence = true, otherwise a retried write can land after a newer one"
+    )]
+    RetriesWithoutIdempotence { retries: i32 },
 }
 
 /// Checks the writer settings before the sink connects.
 ///
 /// fluss-rs checks `writer_acks` only when idempotence is on, and parses any other
 /// integer, so a value such as `2` would open the sink and then fail every write.
+/// Without idempotence a retried batch can land after a newer one, so an older upsert
+/// could restore a row that a later delete removed.
 ///
 /// # Errors
 ///
@@ -337,6 +343,11 @@ pub fn validate_writer_config(config: &FlussConfig) -> Result<(), ConfigError> {
     if !(acks.eq_ignore_ascii_case("all") || matches!(acks, "-1" | "0" | "1")) {
         return Err(ConfigError::UnsupportedWriterAcks {
             acks: acks.to_owned(),
+        });
+    }
+    if !config.writer_enable_idempotence && config.writer_retries > 0 {
+        return Err(ConfigError::RetriesWithoutIdempotence {
+            retries: config.writer_retries,
         });
     }
     Ok(())
@@ -558,6 +569,31 @@ mod tests {
                 "acks {acks}"
             );
         }
+    }
+
+    #[test]
+    fn given_idempotence_off_with_retries_when_validating_should_reject() {
+        let config = ResolvedFlussSinkConfig::from(FlussSinkConfig {
+            writer_enable_idempotence: Some(false),
+            writer_retries: Some(2),
+            ..FlussSinkConfig::default()
+        });
+
+        assert_eq!(
+            validate_writer_config(&config.fluss),
+            Err(ConfigError::RetriesWithoutIdempotence { retries: 2 })
+        );
+    }
+
+    #[test]
+    fn given_idempotence_off_without_retries_when_validating_should_accept() {
+        let config = ResolvedFlussSinkConfig::from(FlussSinkConfig {
+            writer_enable_idempotence: Some(false),
+            writer_retries: Some(0),
+            ..FlussSinkConfig::default()
+        });
+
+        assert_eq!(validate_writer_config(&config.fluss), Ok(()));
     }
 
     #[test]

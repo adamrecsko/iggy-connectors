@@ -145,6 +145,11 @@ Idempotent writes require `writer_acks = "all"` or `"-1"`,
 `writer_retries > 0`, and
 `writer_max_inflight_requests_per_bucket <= 5`.
 
+The sink refuses to open with `writer_enable_idempotence = false` while
+`writer_retries > 0`. Without idempotence a retried batch can land after a newer
+one, so an older upsert could restore a row that a later delete removed. To turn
+idempotence off, set `writer_retries = 0` too.
+
 ### Security settings
 
 | Field                     | Type   | Default       | Description                                                                                                 |

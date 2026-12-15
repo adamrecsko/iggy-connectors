@@ -84,7 +84,7 @@ The sink keeps one writer and one schema in memory for every table it routes to.
 
 ## Error Handling & Delivery Semantics
 
-The sink waits for Fluss to acknowledge every row before `consume` returns. The Fluss writer retries transient failures, and with `writer_enable_idempotence = true` Fluss removes duplicate retried batches.
+The sink waits for Fluss to acknowledge every row before `consume` returns. The Fluss writer retries transient failures, and with `writer_enable_idempotence = true` Fluss removes duplicate retried batches. The sink refuses to open with idempotence off while `writer_retries` is above `0`, because a retried batch could then land after a newer one and an older upsert could restore a deleted row.
 
 A message that the sink cannot convert or route is skipped. The other messages of the batch are still written, and the batch returns an error. With dynamic routing, a JSON value that cannot be decoded as its column type is written as null, and the rest of the row is kept. The sink does not count or log these nulls. A null in a column that does not allow nulls, such as a primary key column, makes the sink skip every message for that table in the batch.
 
