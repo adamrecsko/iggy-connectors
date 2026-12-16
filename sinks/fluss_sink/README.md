@@ -245,6 +245,12 @@ the column's range, logs a warning, and counts it as an error. Decoding would
 otherwise truncate `42.5` to `42` and upsert or delete a different row. In a
 column outside the primary key, a fractional number is truncated.
 
+A `BYTES` or `BINARY(n)` column takes a JSON string of hex digits, for example
+`"00ff"`. The sink writes null in place of a value that is not such a string,
+or that does not decode to `n` bytes for `BINARY(n)`, keeps the rest of the
+row and logs a warning. When the column does not allow nulls, the sink skips
+the message, logs a warning, and counts it as an error.
+
 The `dynamic_route_field` value comes from the message payload, and the sink does not
 restrict it to the tables listed in `tables`. With `auto_create_table = true`,
 any producer that can write to the stream can make the sink create tables in
