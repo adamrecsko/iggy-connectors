@@ -18,6 +18,7 @@
 mod multi_table;
 mod static_table;
 
+use arrow::datatypes::DataType;
 use fluss::metadata::TablePath;
 use iggy_connector_sdk::Error as ConnectorError;
 use thiserror::Error;
@@ -77,6 +78,15 @@ pub enum Error {
         table_path: TablePath,
         reason: String,
     },
+    #[error(
+        "Message [{id}]: primary key column [{column}] of type {data_type} cannot hold {value} exactly"
+    )]
+    LossyPrimaryKey {
+        id: u128,
+        column: String,
+        data_type: DataType,
+        value: String,
+    },
     #[error("Table [{table_path}] is in a database that allowed_databases does not list")]
     DatabaseNotAllowed { table_path: TablePath },
     #[error(
@@ -135,7 +145,8 @@ impl From<Error> for ConnectorError {
             Error::ExtractStringField { .. }
             | Error::FailedToExtractTablePath { .. }
             | Error::FailedToAddToRecordBatch { .. }
-            | Error::DatabaseNotAllowed { .. } => Self::InvalidRecordValue(message),
+            | Error::DatabaseNotAllowed { .. }
+            | Error::LossyPrimaryKey { .. } => Self::InvalidRecordValue(message),
             Error::TableLimitReached { .. }
             | Error::RouteFieldIsOperationColumn { .. }
             | Error::EmptyOperationColumn
