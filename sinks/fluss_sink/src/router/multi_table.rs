@@ -20,7 +20,11 @@ use std::{
     sync::Arc,
 };
 
-use arrow::{array::RecordBatch, datatypes::Schema, json::ReaderBuilder};
+use arrow::{
+    array::RecordBatch,
+    datatypes::{DataType, Schema},
+    json::ReaderBuilder,
+};
 use fluss::metadata::TablePath;
 use iggy_connector_sdk::{ConsumedMessage, Payload};
 use simd_json::prelude::*;
@@ -169,12 +173,15 @@ impl MultiTableRouter {
                 }
             };
 
+            let table_messages = self.clean_messages(&table, &entry, table_messages, &mut outcome);
+            let decoded_count = table_messages.len();
+
             let batch = match to_record_batch(&table_messages, Arc::clone(&entry.arrow_schema)) {
                 Ok(batch) => batch,
                 Err(error) => {
-                    outcome.stat.errors += message_count as u64;
+                    outcome.stat.errors += decoded_count as u64;
                     warn!(
-                        "Fluss sink ID {}: Skipping {message_count} messages for table '{table}', record batch conversion failed: {error}",
+                        "Fluss sink ID {}: Skipping {decoded_count} messages for table '{table}', record batch conversion failed: {error}",
                         self.connector_id
                     );
                     outcome.last_error = Some(error);
@@ -216,6 +223,135 @@ impl MultiTableRouter {
         }
 
         outcome
+    }
+
+    /// Messages that cannot be written as they are get skipped and counted as errors
+    /// here, so that one bad message does not fail the record batch of its whole table.
+    fn clean_messages(
+        &self,
+        table: &TablePath,
+        entry: &SchemaEntry,
+        messages: Vec<ConsumedMessage>,
+        outcome: &mut RouteOutcome,
+    ) -> Vec<ConsumedMessage> {
+        let key_columns = integer_key_columns(entry);
+        let mut skipped = 0_u64;
+        let mut last_error = None;
+        let kept = messages
+            .into_iter()
+            .filter(|message| match clean_message(message, &key_columns) {
+                Ok(()) => true,
+                Err(error) => {
+                    skipped += 1;
+                    last_error = Some(error);
+                    false
+                }
+            })
+            .collect::<Vec<_>>();
+
+        if let Some(error) = last_error {
+            warn!(
+                "Fluss sink ID {}: Skipping {skipped} messages for table '{table}' that cannot be written as they are, last: {error}",
+                self.connector_id
+            );
+            outcome.stat.errors += skipped;
+            outcome.last_error = Some(error);
+        }
+        kept
+    }
+}
+
+fn clean_message(
+    message: &ConsumedMessage,
+    key_columns: &[(&str, &DataType, u8)],
+) -> Result<(), Error> {
+    check_integer_keys(message, key_columns)
+}
+
+/// Primary key columns of an integer type, with the bit width of that type.
+fn integer_key_columns(entry: &SchemaEntry) -> Vec<(&str, &DataType, u8)> {
+    let Some(primary_key) = entry.table_descriptor.schema().primary_key() else {
+        return Vec::new();
+    };
+    primary_key
+        .column_names()
+        .iter()
+        .filter_map(|name| {
+            let field = entry.arrow_schema.field_with_name(name).ok()?;
+            let bits = integer_bits(field.data_type())?;
+            Some((name.as_str(), field.data_type(), bits))
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only the signed integer types that Fluss maps to need a check"
+)]
+const fn integer_bits(data_type: &DataType) -> Option<u8> {
+    match data_type {
+        DataType::Int8 => Some(8),
+        DataType::Int16 => Some(16),
+        DataType::Int32 => Some(32),
+        DataType::Int64 => Some(64),
+        _ => None,
+    }
+}
+
+/// The JSON decoder truncates a fractional number for an integer column and turns an
+/// out-of-range one into null. In a key column the first would upsert or delete another
+/// row. Strings, nulls and other JSON types are left to the decoder.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "Only JSON numbers can lose precision in an integer column"
+)]
+fn check_integer_keys(
+    message: &ConsumedMessage,
+    key_columns: &[(&str, &DataType, u8)],
+) -> Result<(), Error> {
+    let Payload::Json(payload) = &message.payload else {
+        return Ok(());
+    };
+    for &(column, data_type, bits) in key_columns {
+        let Some(value) = payload.get(column) else {
+            continue;
+        };
+        let exact = match value.value_type() {
+            ValueType::F64 => value
+                .as_f64()
+                .is_some_and(|number| fits_integer(number, bits)),
+            ValueType::I64 => value
+                .as_i64()
+                .is_some_and(|number| fits(i128::from(number), bits)),
+            ValueType::U64 => value
+                .as_u64()
+                .is_some_and(|number| fits(i128::from(number), bits)),
+            _ => true,
+        };
+        if !exact {
+            return Err(Error::LossyPrimaryKey {
+                id: message.id,
+                column: column.to_owned(),
+                data_type: data_type.clone(),
+                value: value.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn fits_integer(number: f64, bits: u8) -> bool {
+    let bound = 2_f64.powi(i32::from(bits) - 1);
+    number.fract() == 0.0 && number >= -bound && number < bound
+}
+
+fn fits(number: i128, bits: u8) -> bool {
+    match bits {
+        8 => i8::try_from(number).is_ok(),
+        16 => i16::try_from(number).is_ok(),
+        32 => i32::try_from(number).is_ok(),
+        64 => i64::try_from(number).is_ok(),
+        _ => false,
     }
 }
 
@@ -392,8 +528,8 @@ mod tests {
     use iggy_connector_sdk::{ConsumedMessage, Payload, Schema as IggySchema};
 
     use super::{
-        Error, MultiTableRouter, extract_string_field, partition_messages_by_route_key,
-        to_record_batch, to_table_path,
+        Error, MultiTableRouter, check_integer_keys, extract_string_field,
+        partition_messages_by_route_key, to_record_batch, to_table_path,
     };
     use crate::{
         ResolvedFlussSinkConfig,
@@ -717,6 +853,88 @@ mod tests {
 
         assert_eq!(codes.value(0), "42");
         assert_eq!(codes.value(1), "true");
+    }
+
+    #[test]
+    fn given_integer_key_columns_when_checking_should_reject_values_that_do_not_fit_exactly() {
+        let int8 = DataType::Int8;
+        let int32 = DataType::Int32;
+        let int64 = DataType::Int64;
+        let key_columns = [("small", &int8, 8), ("mid", &int32, 32), ("id", &int64, 64)];
+        let check = |payload: &str| check_integer_keys(&json_message(7, payload), &key_columns);
+
+        for exact in [
+            r#"{"id":42}"#,
+            r#"{"id":42.0}"#,
+            r#"{"id":-9223372036854775808,"mid":-2147483648,"small":-128}"#,
+            r#"{"id":9223372036854775807,"mid":2147483647,"small":127}"#,
+            r#"{"id":"42.5"}"#,
+            r#"{"id":null}"#,
+            r#"{"other":1.5}"#,
+        ] {
+            assert!(check(exact).is_ok(), "{exact} should pass");
+        }
+
+        for (lossy, expected_column) in [
+            (r#"{"id":42.5}"#, "id"),
+            (r#"{"id":1e19}"#, "id"),
+            (r#"{"id":18446744073709551615}"#, "id"),
+            (r#"{"id":1,"mid":2147483648}"#, "mid"),
+            (r#"{"id":1,"small":-129}"#, "small"),
+        ] {
+            let error = check(lossy).expect_err("A lossy key should be rejected");
+            assert!(
+                matches!(&error, Error::LossyPrimaryKey { id: 7, column, .. } if column == expected_column),
+                "{lossy}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_fractional_key_when_routing_should_skip_that_message_and_write_the_rest() {
+        let router = MultiTableRouter::new(1, &auto_create_config());
+        let writer = RecordingWriter::default();
+        let schema = fluss::metadata::Schema::builder()
+            .with_columns(vec![
+                Column::new("id", DataTypes::bigint().as_non_nullable()),
+                Column::new("op", DataTypes::string()),
+                Column::new("qty", DataTypes::bigint()),
+            ])
+            .primary_key(vec!["id".to_owned()])
+            .expect("Primary key should be valid")
+            .build()
+            .expect("Fluss schema should build");
+        writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .insert(
+                TablePath::new("fluss", "orders"),
+                TableDescriptor::builder()
+                    .schema(schema)
+                    .build()
+                    .expect("Table descriptor should build"),
+            );
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(1, r#"{"table":"fluss.orders","id":42,"op":"u","qty":1.5}"#),
+                json_message(2, r#"{"table":"fluss.orders","id":42.5,"op":"d"}"#),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (1, 1));
+        assert!(matches!(
+            last_error,
+            Some(Error::LossyPrimaryKey { id: 2, column, .. }) if column == "id"
+        ));
+        let writes = writer
+            .writes
+            .lock()
+            .expect("table writes lock should not be poisoned");
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].rows, 1);
     }
 
     #[test]
