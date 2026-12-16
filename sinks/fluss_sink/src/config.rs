@@ -140,6 +140,14 @@ pub struct TableConfig {
 }
 
 impl TableConfig {
+    /// Whether the table is created with a primary key rather than as a log table.
+    #[must_use]
+    pub fn has_primary_key(&self) -> bool {
+        self.primary_keys
+            .as_ref()
+            .is_some_and(|primary_keys| !primary_keys.is_empty())
+    }
+
     /// Whether `column` is one of the configured primary key columns.
     #[must_use]
     pub fn primary_key_contains(&self, column: &str) -> bool {

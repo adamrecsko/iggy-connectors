@@ -173,10 +173,10 @@ impl SchemaCatalog {
             .remove(table);
     }
 
-    pub async fn infer_and_create_table(
+    pub async fn infer_and_create_table<'a>(
         &self,
         table: &TablePath,
-        messages: &[ConsumedMessage],
+        messages: impl IntoIterator<Item = &'a ConsumedMessage>,
         writer: &impl TableWriter,
         row_operations: &RowOperations,
     ) -> Result<Arc<SchemaEntry>, Error> {
@@ -364,9 +364,11 @@ fn without_null_element(
     clippy::wildcard_enum_match_arm,
     reason = "Schema inference supports only JSON payloads"
 )]
-fn sample_and_infer_schema(messages: &[ConsumedMessage]) -> Result<Schema, Error> {
+fn sample_and_infer_schema<'a>(
+    messages: impl IntoIterator<Item = &'a ConsumedMessage>,
+) -> Result<Schema, Error> {
     let values = messages
-        .iter()
+        .into_iter()
         .map(|message| match &message.payload {
             Payload::Json(value) => {
                 simd_json::serde::from_refowned_value::<serde_json::Value>(value).map_err(|error| {
