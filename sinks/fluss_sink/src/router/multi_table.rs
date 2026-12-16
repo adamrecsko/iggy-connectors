@@ -33,9 +33,10 @@ use tracing::warn;
 use super::{BinaryProblem, Error};
 use crate::{
     ResolvedFlussSinkConfig,
+    config::TableConfig,
     router::RouteOutcome,
     schema_catalog::{SchemaCatalog, SchemaEntry},
-    writer::{RowOperations, Stat, TableWriter, WriterError},
+    writer::{RowOp, RowOperations, Stat, TableWriter, WriterError},
 };
 
 #[derive(Debug)]
@@ -132,8 +133,14 @@ impl MultiTableRouter {
             {
                 Some(schema) => schema,
                 None if self.auto_create_table => {
+                    let samples = self.inference_samples(table, messages);
+                    if samples.is_empty() {
+                        return Err(Error::NoUpsertToCreateTable {
+                            table_path: table.to_owned(),
+                        });
+                    }
                     self.schema_catalog
-                        .infer_and_create_table(table, messages, writer, &self.row_operations())
+                        .infer_and_create_table(table, samples, writer, &self.row_operations())
                         .await?
                 }
                 None => {
@@ -162,6 +169,10 @@ impl MultiTableRouter {
 
             let entry = match maybe_entry {
                 Ok(entry) => entry,
+                Err(error @ Error::NoUpsertToCreateTable { .. }) => {
+                    self.skip_until_created(&table, &table_messages, error, &mut outcome);
+                    continue;
+                }
                 Err(error) => {
                     warn!(
                         "Fluss sink ID {}: Skipping {message_count} messages for table '{table}', schema could not be resolved: {error}",
@@ -223,6 +234,54 @@ impl MultiTableRouter {
         }
 
         outcome
+    }
+
+    /// A primary-key table takes its columns from upserts only. A delete carries only what the
+    /// key needs and a row with another operation is never written, so a table inferred from
+    /// them would leave out fields of the upserts that follow. A log table appends every row.
+    fn inference_samples<'a>(
+        &self,
+        table: &TablePath,
+        messages: &'a [ConsumedMessage],
+    ) -> Vec<&'a ConsumedMessage> {
+        let has_primary_key = self
+            .schema_catalog
+            .table_configs()
+            .get(&table.to_string())
+            .is_some_and(TableConfig::has_primary_key);
+        messages
+            .iter()
+            .filter(|message| {
+                !has_primary_key
+                    || message_operation(message, &self.operation_column) == Some(RowOp::Upsert)
+            })
+            .collect()
+    }
+
+    /// Until an upsert creates the table it holds no row, so a delete has nothing to remove and
+    /// is done. A message with another operation would be skipped by the writer as an error.
+    fn skip_until_created(
+        &self,
+        table: &TablePath,
+        messages: &[ConsumedMessage],
+        error: Error,
+        outcome: &mut RouteOutcome,
+    ) {
+        let deletes = messages
+            .iter()
+            .filter(|message| {
+                message_operation(message, &self.operation_column) == Some(RowOp::Delete)
+            })
+            .count();
+        let failed = messages.len() - deletes;
+        warn!(
+            "Fluss sink ID {}: Table '{table}' is created only when a message upserts a row into it. Skipped {deletes} deletes, which have no row to remove, and {failed} messages whose operation is not \"u\" or \"d\"",
+            self.connector_id
+        );
+        if failed > 0 {
+            outcome.stat.errors += failed as u64;
+            outcome.last_error = Some(error);
+        }
     }
 
     /// Messages that cannot be written as they are get skipped and counted as errors
@@ -385,6 +444,15 @@ fn fits(number: i128, bits: u8) -> bool {
         64 => i64::try_from(number).is_ok(),
         _ => false,
     }
+}
+
+/// The operation that the writer applies to the row of `message`, or `None` when the row
+/// would be skipped.
+fn message_operation(message: &ConsumedMessage, operation_column: &str) -> Option<RowOp> {
+    let Payload::Json(payload) = &message.payload else {
+        return None;
+    };
+    payload.get_str(operation_column)?.parse().ok()
 }
 
 fn binary_columns(entry: &SchemaEntry) -> Vec<&Field> {
@@ -1174,6 +1242,122 @@ mod tests {
             .expect("table writes lock should not be poisoned");
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].rows, 2);
+    }
+
+    #[test]
+    fn given_new_primary_key_table_without_upsert_when_routing_should_skip_deletes_and_create_it_on_first_upsert()
+     {
+        let router = MultiTableRouter::new(
+            1,
+            &ResolvedFlussSinkConfig {
+                tables: HashMap::from([(
+                    "fluss.orders".to_owned(),
+                    TableConfig {
+                        primary_keys: Some(vec!["id".to_owned()]),
+                        ..TableConfig::default()
+                    },
+                )]),
+                ..auto_create_config()
+            },
+        );
+        let writer = RecordingWriter::default();
+        let table = TablePath::new("fluss", "orders");
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(1, r#"{"table":"fluss.orders","id":1,"op":"d"}"#),
+                json_message(2, r#"{"table":"fluss.orders","id":2,"op":"d"}"#),
+                json_message(3, r#"{"table":"fluss.orders","id":3,"op":"x"}"#),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (0, 1));
+        assert!(matches!(
+            last_error,
+            Some(Error::NoUpsertToCreateTable { table_path }) if table_path == table
+        ));
+        assert!(
+            writer
+                .created
+                .lock()
+                .expect("created tables lock should not be poisoned")
+                .is_empty()
+        );
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(4, r#"{"table":"fluss.orders","id":4,"op":"d"}"#),
+                json_message(5, r#"{"table":"fluss.orders","id":5,"op":"d"}"#),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (0, 0));
+        assert!(last_error.is_none());
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(
+                    6,
+                    r#"{"table":"fluss.orders","id":6,"op":"d","deleted_by":"Bob"}"#,
+                ),
+                json_message(
+                    7,
+                    r#"{"table":"fluss.orders","id":7,"op":"u","name":"Ada"}"#,
+                ),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (2, 0));
+        assert!(last_error.is_none());
+        let descriptor = writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .get(&table)
+            .cloned()
+            .expect("The upsert should create the table");
+        let columns = descriptor
+            .schema()
+            .columns()
+            .iter()
+            .map(|column| column.name().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["id", "name", "op", "table"]);
+    }
+
+    #[test]
+    fn given_new_log_table_and_only_deletes_when_routing_should_create_it_from_every_message() {
+        let router = MultiTableRouter::new(1, &auto_create_config());
+        let writer = RecordingWriter::default();
+        let table = TablePath::new("fluss", "events");
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![json_message(
+                1,
+                r#"{"table":"fluss.events","id":1,"op":"d","reason":"gone"}"#,
+            )],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (1, 0));
+        assert!(last_error.is_none());
+        let descriptor = writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .get(&table)
+            .cloned()
+            .expect("A log table appends every row, so a delete should create it");
+        let columns = descriptor
+            .schema()
+            .columns()
+            .iter()
+            .map(|column| column.name().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["id", "op", "reason", "table"]);
     }
 
     #[test]

@@ -324,14 +324,14 @@ impl WriterError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RowOp {
+pub enum RowOp {
     Upsert,
     Delete,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[error("op must be \"u\" or \"d\"")]
-struct UnknownRowOp;
+pub struct UnknownRowOp;
 
 impl FromStr for RowOp {
     type Err = UnknownRowOp;

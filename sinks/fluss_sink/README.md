@@ -213,6 +213,12 @@ The Iggy stream must use `schema = "json"` so the sink receives JSON payloads.
 For an existing table, the sink loads its Fluss schema. For a missing table
 with automatic creation enabled, it infers columns and types from the JSON
 messages in the first batch for that table, then applies its `tables` settings.
+When `tables` gives the table a primary key, only the upserts (`"u"`) of the
+batch shape it, because a delete carries only the key and a row with another
+operation is never written. The sink creates such a table with the first batch
+that has an upsert for it. Until then it skips deletes for that table, which
+have no row to remove, without counting them as errors, counts messages with
+any other operation as errors, and logs a warning.
 Nested JSON objects and arrays become corresponding Fluss fields. The sink does
 not create the table when a sampled field holds an integer above the `BIGINT`
 range, because a `DOUBLE` column would round it. It skips the table's messages
@@ -222,8 +228,8 @@ cached schema; the sink does not evolve an existing table.
 
 The sink drops payload fields that are not columns of the table schema. It
 does not log or count them, and it writes the rest of the row. With automatic
-creation, this includes a field that first appears after the first batch for
-the table. It also includes a field whose sampled values in the first batch
+creation, this includes a field that first appears after the batch that
+creates the table. It also includes a field whose sampled values in that batch
 were all null or empty, but the sink logs a warning with those column names
 when it creates the table. Inside a nested object only that field is left out,
 for example `customer.middle`, and the object keeps its other fields.
@@ -276,8 +282,8 @@ row than the upsert it should remove. A refused table is not cached and does
 not count against `max_tables`, so the sink checks it again on the next batch
 and writes to it once the table is fixed. With dynamic routing, the sink refuses
 to start when a `tables` entry lists `operation_column` in `primary_keys`.
-With automatic creation, the sink creates a primary-key table only when the first batch for it has a string
-operation field. The route and operation fields are regular columns when they
+With automatic creation, the sink creates a primary-key table only from a batch
+with an upsert, as described above. The route and operation fields are regular columns when they
 are present in the table schema.
 
 Messages without a valid route are skipped. If a table cannot be found and

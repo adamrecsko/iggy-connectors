@@ -96,6 +96,10 @@ pub enum Error {
         data_type: DataType,
         problem: BinaryProblem,
     },
+    #[error(
+        "Primary key table [{table_path}] does not exist yet and no message of the batch upserts a row to create it from"
+    )]
+    NoUpsertToCreateTable { table_path: TablePath },
     #[error("Table [{table_path}] is in a database that allowed_databases does not list")]
     DatabaseNotAllowed { table_path: TablePath },
     #[error(
@@ -167,7 +171,8 @@ impl From<Error> for ConnectorError {
             | Error::FailedToAddToRecordBatch { .. }
             | Error::DatabaseNotAllowed { .. }
             | Error::LossyPrimaryKey { .. }
-            | Error::MalformedBinary { .. } => Self::InvalidRecordValue(message),
+            | Error::MalformedBinary { .. }
+            | Error::NoUpsertToCreateTable { .. } => Self::InvalidRecordValue(message),
             Error::TableLimitReached { .. }
             | Error::RouteFieldIsOperationColumn { .. }
             | Error::EmptyOperationColumn
