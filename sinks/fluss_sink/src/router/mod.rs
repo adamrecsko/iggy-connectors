@@ -87,6 +87,15 @@ pub enum Error {
         data_type: DataType,
         value: String,
     },
+    #[error(
+        "Message [{id}]: value of column [{column}] of type {data_type} {problem}, the column does not allow nulls"
+    )]
+    MalformedBinary {
+        id: u128,
+        column: String,
+        data_type: DataType,
+        problem: BinaryProblem,
+    },
     #[error("Table [{table_path}] is in a database that allowed_databases does not list")]
     DatabaseNotAllowed { table_path: TablePath },
     #[error(
@@ -132,6 +141,17 @@ impl From<schema_catalog::Error> for Error {
     }
 }
 
+/// Why a JSON value cannot be decoded into a binary column, which takes hex strings.
+#[derive(Debug, Error)]
+pub enum BinaryProblem {
+    #[error("is not a string")]
+    NotAString,
+    #[error("is not a hex string")]
+    InvalidHex,
+    #[error("decodes to {bytes} bytes")]
+    WrongLength { bytes: usize },
+}
+
 impl From<Error> for ConnectorError {
     fn from(error: Error) -> Self {
         let message = error.to_string();
@@ -146,7 +166,8 @@ impl From<Error> for ConnectorError {
             | Error::FailedToExtractTablePath { .. }
             | Error::FailedToAddToRecordBatch { .. }
             | Error::DatabaseNotAllowed { .. }
-            | Error::LossyPrimaryKey { .. } => Self::InvalidRecordValue(message),
+            | Error::LossyPrimaryKey { .. }
+            | Error::MalformedBinary { .. } => Self::InvalidRecordValue(message),
             Error::TableLimitReached { .. }
             | Error::RouteFieldIsOperationColumn { .. }
             | Error::EmptyOperationColumn

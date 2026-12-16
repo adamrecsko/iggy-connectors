@@ -22,15 +22,15 @@ use std::{
 
 use arrow::{
     array::RecordBatch,
-    datatypes::{DataType, Schema},
+    datatypes::{DataType, Field, Schema},
     json::ReaderBuilder,
 };
 use fluss::metadata::TablePath;
 use iggy_connector_sdk::{ConsumedMessage, Payload};
-use simd_json::prelude::*;
+use simd_json::{OwnedValue, prelude::*};
 use tracing::warn;
 
-use super::Error;
+use super::{BinaryProblem, Error};
 use crate::{
     ResolvedFlussSinkConfig,
     router::RouteOutcome,
@@ -234,21 +234,32 @@ impl MultiTableRouter {
         messages: Vec<ConsumedMessage>,
         outcome: &mut RouteOutcome,
     ) -> Vec<ConsumedMessage> {
-        let key_columns = integer_key_columns(entry);
+        let columns = CleanupColumns::new(entry);
         let mut skipped = 0_u64;
+        let mut repaired = 0_u64;
         let mut last_error = None;
         let kept = messages
             .into_iter()
-            .filter(|message| match clean_message(message, &key_columns) {
-                Ok(()) => true,
+            .filter_map(|mut message| match clean_message(&mut message, &columns) {
+                Ok(Cleanup::Unchanged) => Some(message),
+                Ok(Cleanup::Repaired) => {
+                    repaired += 1;
+                    Some(message)
+                }
                 Err(error) => {
                     skipped += 1;
                     last_error = Some(error);
-                    false
+                    None
                 }
             })
             .collect::<Vec<_>>();
 
+        if repaired > 0 {
+            warn!(
+                "Fluss sink ID {}: Writing {repaired} messages for table '{table}' with malformed binary values set to null",
+                self.connector_id
+            );
+        }
         if let Some(error) = last_error {
             warn!(
                 "Fluss sink ID {}: Skipping {skipped} messages for table '{table}' that cannot be written as they are, last: {error}",
@@ -261,11 +272,32 @@ impl MultiTableRouter {
     }
 }
 
+enum Cleanup {
+    Unchanged,
+    Repaired,
+}
+
+/// Columns of one table whose JSON values are checked before decoding.
+struct CleanupColumns<'a> {
+    integer_keys: Vec<(&'a str, &'a DataType, u8)>,
+    binaries: Vec<&'a Field>,
+}
+
+impl<'a> CleanupColumns<'a> {
+    fn new(entry: &'a SchemaEntry) -> Self {
+        Self {
+            integer_keys: integer_key_columns(entry),
+            binaries: binary_columns(entry),
+        }
+    }
+}
+
 fn clean_message(
-    message: &ConsumedMessage,
-    key_columns: &[(&str, &DataType, u8)],
-) -> Result<(), Error> {
-    check_integer_keys(message, key_columns)
+    message: &mut ConsumedMessage,
+    columns: &CleanupColumns<'_>,
+) -> Result<Cleanup, Error> {
+    check_integer_keys(message, &columns.integer_keys)?;
+    null_malformed_binaries(message, &columns.binaries)
 }
 
 /// Primary key columns of an integer type, with the bit width of that type.
@@ -353,6 +385,76 @@ fn fits(number: i128, bits: u8) -> bool {
         64 => i64::try_from(number).is_ok(),
         _ => false,
     }
+}
+
+fn binary_columns(entry: &SchemaEntry) -> Vec<&Field> {
+    entry
+        .arrow_schema
+        .fields()
+        .iter()
+        .filter(|field| {
+            matches!(
+                field.data_type(),
+                DataType::Binary
+                    | DataType::LargeBinary
+                    | DataType::BinaryView
+                    | DataType::FixedSizeBinary(_)
+            )
+        })
+        .map(AsRef::as_ref)
+        .collect()
+}
+
+/// The JSON decoder reads binary values as hex strings and, unlike for other types, fails
+/// the whole record batch on one it cannot read. Such a value is set to null so the rest of
+/// the row is still written, and a message whose column does not allow nulls is rejected.
+fn null_malformed_binaries(
+    message: &mut ConsumedMessage,
+    columns: &[&Field],
+) -> Result<Cleanup, Error> {
+    let id = message.id;
+    let Payload::Json(payload) = &mut message.payload else {
+        return Ok(Cleanup::Unchanged);
+    };
+    let mut cleanup = Cleanup::Unchanged;
+    for field in columns {
+        let Some(value) = payload.get_mut(field.name().as_str()) else {
+            continue;
+        };
+        let Err(problem) = check_binary(value, field.data_type()) else {
+            continue;
+        };
+        if !field.is_nullable() {
+            return Err(Error::MalformedBinary {
+                id,
+                column: field.name().clone(),
+                data_type: field.data_type().clone(),
+                problem,
+            });
+        }
+        *value = OwnedValue::null();
+        cleanup = Cleanup::Repaired;
+    }
+    Ok(cleanup)
+}
+
+fn check_binary(value: &OwnedValue, data_type: &DataType) -> Result<(), BinaryProblem> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(hex) = value.as_str() else {
+        return Err(BinaryProblem::NotAString);
+    };
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(BinaryProblem::InvalidHex);
+    }
+    let bytes = hex.len().div_ceil(2);
+    if let DataType::FixedSizeBinary(length) = data_type
+        && usize::try_from(*length) != Ok(bytes)
+    {
+        return Err(BinaryProblem::WrongLength { bytes });
+    }
+    Ok(())
 }
 
 #[expect(
@@ -526,10 +628,11 @@ mod tests {
     };
     use fluss::metadata::{Column, DataTypes, TableDescriptor, TablePath};
     use iggy_connector_sdk::{ConsumedMessage, Payload, Schema as IggySchema};
+    use simd_json::prelude::*;
 
     use super::{
-        Error, MultiTableRouter, check_integer_keys, extract_string_field,
-        partition_messages_by_route_key, to_record_batch, to_table_path,
+        BinaryProblem, Cleanup, Error, MultiTableRouter, check_integer_keys, extract_string_field,
+        null_malformed_binaries, partition_messages_by_route_key, to_record_batch, to_table_path,
     };
     use crate::{
         ResolvedFlussSinkConfig,
@@ -935,6 +1038,142 @@ mod tests {
             .expect("table writes lock should not be poisoned");
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].rows, 1);
+    }
+
+    #[test]
+    fn given_binary_columns_when_cleaning_should_null_malformed_values_and_reject_required_ones() {
+        let key = Field::new("key", DataType::Binary, false);
+        let data = Field::new("data", DataType::Binary, true);
+        let code = Field::new("code", DataType::FixedSizeBinary(2), true);
+        let columns = [&key, &data, &code];
+        let clean = |payload: &str| {
+            let mut message = json_message(7, payload);
+            null_malformed_binaries(&mut message, &columns).map(|cleanup| (cleanup, message))
+        };
+        let is_null = |message: &ConsumedMessage, column: &str| {
+            let Payload::Json(payload) = &message.payload else {
+                return false;
+            };
+            payload
+                .get(column)
+                .is_some_and(simd_json::OwnedValue::is_null)
+        };
+
+        for valid in [
+            r#"{"key":"00ff","data":"0aF","code":"abcd"}"#,
+            r#"{"key":"","data":null,"code":"abc"}"#,
+            r#"{"other":"zz"}"#,
+        ] {
+            let result = clean(valid);
+            assert!(
+                matches!(result, Ok((Cleanup::Unchanged, _))),
+                "{valid} should be unchanged"
+            );
+        }
+
+        for (malformed, nulled) in [
+            (r#"{"key":"00","data":"zz","code":"abcd"}"#, &["data"][..]),
+            (
+                r#"{"key":"00","data":5,"code":"abcdef"}"#,
+                &["data", "code"][..],
+            ),
+            (
+                r#"{"key":"00","data":{"a":1},"code":true}"#,
+                &["data", "code"][..],
+            ),
+        ] {
+            let Ok((Cleanup::Repaired, message)) = clean(malformed) else {
+                panic!("{malformed} should be repaired");
+            };
+            for column in nulled {
+                assert!(
+                    is_null(&message, column),
+                    "{malformed}: {column} should be null"
+                );
+            }
+            assert!(!is_null(&message, "key"), "{malformed}: key should be kept");
+        }
+
+        for (required, expected) in [
+            (r#"{"key":"xyz","data":"00"}"#, "is not a hex string"),
+            (r#"{"key":7}"#, "is not a string"),
+        ] {
+            let Err(error) = clean(required) else {
+                panic!("{required} should be rejected");
+            };
+            assert!(
+                matches!(&error, Error::MalformedBinary { id: 7, column, .. } if column == "key"),
+                "{required}: {error:?}"
+            );
+            assert!(error.to_string().contains(expected), "{required}: {error}");
+        }
+        assert!(matches!(
+            clean(r#"{"key":"00","code":"abcdef"}"#),
+            Ok((Cleanup::Repaired, _))
+        ));
+        assert_eq!(
+            BinaryProblem::WrongLength { bytes: 3 }.to_string(),
+            "decodes to 3 bytes"
+        );
+    }
+
+    #[test]
+    fn given_malformed_binary_values_when_routing_should_null_optional_ones_and_skip_required_ones()
+    {
+        let router = MultiTableRouter::new(1, &auto_create_config());
+        let writer = RecordingWriter::default();
+        let schema = fluss::metadata::Schema::builder()
+            .with_columns(vec![
+                Column::new("id", DataTypes::bigint().as_non_nullable()),
+                Column::new("op", DataTypes::string()),
+                Column::new("data", DataTypes::bytes()),
+                Column::new("signature", DataTypes::bytes().as_non_nullable()),
+            ])
+            .primary_key(vec!["id".to_owned()])
+            .expect("Primary key should be valid")
+            .build()
+            .expect("Fluss schema should build");
+        writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .insert(
+                TablePath::new("fluss", "orders"),
+                TableDescriptor::builder()
+                    .schema(schema)
+                    .build()
+                    .expect("Table descriptor should build"),
+            );
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(
+                    1,
+                    r#"{"table":"fluss.orders","id":1,"op":"u","data":"00ff","signature":"01"}"#,
+                ),
+                json_message(
+                    2,
+                    r#"{"table":"fluss.orders","id":2,"op":"u","data":"not hex","signature":"02"}"#,
+                ),
+                json_message(
+                    3,
+                    r#"{"table":"fluss.orders","id":3,"op":"u","data":"00","signature":"not hex"}"#,
+                ),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (2, 1));
+        assert!(matches!(
+            last_error,
+            Some(Error::MalformedBinary { id: 3, column, .. }) if column == "signature"
+        ));
+        let writes = writer
+            .writes
+            .lock()
+            .expect("table writes lock should not be poisoned");
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].rows, 2);
     }
 
     #[test]
