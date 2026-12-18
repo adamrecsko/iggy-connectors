@@ -55,7 +55,7 @@ verbose_logging = false
 | `dynamic_route_field` | string | `table` | JSON string field with `database.table`, for dynamic routing |
 | `operation_column` | string | `op` | `STRING` column that selects upsert or delete per row of a primary-key table, for dynamic routing |
 | `allowed_databases` | array | unset | Databases that dynamic routing may write to. Unset allows every database |
-| `max_tables` | usize | `1000` | Maximum number of tables that dynamic routing keeps open |
+| `max_tables` | usize | `1000` | Maximum number of tables that dynamic routing keeps open. Must be at least 1 |
 | `target_database` | string | `fluss` | Target database, for static routing |
 | `target_table` | string | `iggy_messages` | Target table, for static routing |
 | `auto_create_table` | bool | `false` | Create missing tables |

@@ -115,6 +115,8 @@ pub enum Error {
     RouteFieldIsOperationColumn { field: String },
     #[error("operation_column must not be empty")]
     EmptyOperationColumn,
+    #[error("max_tables must be at least 1, with 0 dynamic routing refuses every table")]
+    ZeroMaxTables,
     #[error(
         "tables.\"{table}\".primary_keys includes the operation column \"{operation_column}\", so a delete would target a different row than the upsert it should remove"
     )]
@@ -176,6 +178,7 @@ impl From<Error> for ConnectorError {
             Error::TableLimitReached { .. }
             | Error::RouteFieldIsOperationColumn { .. }
             | Error::EmptyOperationColumn
+            | Error::ZeroMaxTables
             | Error::OperationColumnInConfiguredPrimaryKey { .. } => {
                 Self::InvalidConfigValue(message)
             }
@@ -242,6 +245,41 @@ mod tests {
             ConnectorError::from(error),
             ConnectorError::InvalidConfigValue(_)
         ));
+    }
+
+    #[test]
+    fn given_zero_max_tables_when_validating_should_return_config_error() {
+        let router = Router::from_config(
+            1,
+            &ResolvedFlussSinkConfig {
+                dynamic_routing: true,
+                max_tables: 0,
+                ..ResolvedFlussSinkConfig::default()
+            },
+        );
+
+        let error = router
+            .validate()
+            .expect_err("max_tables = 0 should be refused");
+
+        assert!(matches!(error, Error::ZeroMaxTables));
+        assert!(matches!(
+            ConnectorError::from(error),
+            ConnectorError::InvalidConfigValue(_)
+        ));
+    }
+
+    #[test]
+    fn given_static_routing_when_validating_should_ignore_zero_max_tables() {
+        let router = Router::from_config(
+            1,
+            &ResolvedFlussSinkConfig {
+                max_tables: 0,
+                ..ResolvedFlussSinkConfig::default()
+            },
+        );
+
+        assert!(router.validate().is_ok());
     }
 
     #[test]

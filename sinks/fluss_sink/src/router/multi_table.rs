@@ -67,7 +67,12 @@ impl MultiTableRouter {
 
     /// The route field holds `database.table`, so if it were also the operation column every
     /// row of a primary-key table would carry the table path as its operation and be skipped.
+    /// With `max_tables = 0` the sink would start and then refuse every table while the runtime
+    /// still commits the offsets, so it is refused before the sink connects.
     pub fn validate(&self) -> Result<(), Error> {
+        if self.max_tables == 0 {
+            return Err(Error::ZeroMaxTables);
+        }
         if self.operation_column.is_empty() {
             return Err(Error::EmptyOperationColumn);
         }
