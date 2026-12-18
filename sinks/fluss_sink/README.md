@@ -80,7 +80,7 @@ fields are added because missing fields use the connector defaults.
 | `dynamic_route_field`      | string | `"table"`         | JSON string field containing `database.table` when `dynamic_routing = true`.                                     |
 | `operation_column`         | string | `"op"`            | `STRING` column that selects upsert or delete per row of a primary-key table when `dynamic_routing = true`.      |
 | `allowed_databases`        | array  | unset             | Databases that dynamic routing may write to. Messages for other databases are refused. Unset allows all.         |
-| `max_tables`               | usize  | `1000`            | Maximum number of tables that dynamic routing keeps open. Messages for further tables are refused.               |
+| `max_tables`               | usize  | `1000`            | Maximum number of tables, at least 1, that dynamic routing keeps open. Messages for further tables are refused.  |
 | `target_database`          | string | `"fluss"`         | Target database for static routing. The database must already exist.                                             |
 | `target_table`             | string | `"iggy_messages"` | Target table for static routing.                                                                                 |
 | `auto_create_table`        | bool   | `false`           | Create missing tables. The static table is checked at startup; multi-table targets are checked when first used.  |
