@@ -396,7 +396,9 @@ const fn integer_bits(data_type: &DataType) -> Option<u8> {
 
 /// The JSON decoder truncates a fractional number for an integer column and turns an
 /// out-of-range one into null. In a key column the first would upsert or delete another
-/// row. Strings, nulls and other JSON types are left to the decoder.
+/// row. A number with a fraction or exponent is parsed as a double, which already rounded
+/// it from 2^53 up, so such a key is refused even when it looks whole. An integer token is
+/// parsed exactly. Strings, nulls and other JSON types are left to the decoder.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "Only JSON numbers can lose precision in an integer column"
@@ -436,9 +438,16 @@ fn check_integer_keys(
     Ok(())
 }
 
+/// Doubles hold every integer below 2^53 exactly, so from there on a whole double can be
+/// the rounded form of another key.
+const MAX_EXACT_DOUBLE_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "A whole double below 2^53 in magnitude converts to i128 exactly"
+)]
 fn fits_integer(number: f64, bits: u8) -> bool {
-    let bound = 2_f64.powi(i32::from(bits) - 1);
-    number.fract() == 0.0 && number >= -bound && number < bound
+    number.fract() == 0.0 && number.abs() < MAX_EXACT_DOUBLE_INTEGER && fits(number as i128, bits)
 }
 
 fn fits(number: i128, bits: u8) -> bool {
@@ -720,6 +729,7 @@ mod tests {
         has_primary_key: bool,
         row_operations: RowOperations,
         rows: usize,
+        batch: RecordBatch,
     }
 
     #[derive(Default)]
@@ -765,6 +775,7 @@ mod tests {
                     has_primary_key: table_descriptor.has_primary_key(),
                     row_operations,
                     rows,
+                    batch,
                 });
             Ok(Stat {
                 errors: self.skipped_rows_per_write,
@@ -1045,6 +1056,9 @@ mod tests {
             r#"{"id":-9223372036854775808,"mid":-2147483648,"small":-128}"#,
             r#"{"id":9223372036854775807,"mid":2147483647,"small":127}"#,
             r#"{"id":"42.5"}"#,
+            r#"{"id":1.0,"mid":-2147483648.0,"small":-128.0}"#,
+            r#"{"id":9007199254740991.0}"#,
+            r#"{"id":-9007199254740991.0}"#,
             r#"{"id":null}"#,
             r#"{"other":1.5}"#,
         ] {
@@ -1054,9 +1068,14 @@ mod tests {
         for (lossy, expected_column) in [
             (r#"{"id":42.5}"#, "id"),
             (r#"{"id":1e19}"#, "id"),
+            (r#"{"id":9007199254740992.0}"#, "id"),
+            (r#"{"id":9007199254740993.0}"#, "id"),
+            (r#"{"id":-9007199254740992.0}"#, "id"),
+            (r#"{"id":1e16}"#, "id"),
             (r#"{"id":18446744073709551615}"#, "id"),
             (r#"{"id":1,"mid":2147483648}"#, "mid"),
             (r#"{"id":1,"small":-129}"#, "small"),
+            (r#"{"id":1,"small":128.0}"#, "small"),
         ] {
             let error = check(lossy).expect_err("A lossy key should be rejected");
             assert!(
@@ -1064,6 +1083,68 @@ mod tests {
                 "{lossy}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn given_bigint_key_above_two_to_the_53_when_routing_should_write_the_integer_token_exactly_and_skip_the_double()
+     {
+        let router = MultiTableRouter::new(1, &auto_create_config());
+        let writer = RecordingWriter::default();
+        let schema = fluss::metadata::Schema::builder()
+            .with_columns(vec![
+                Column::new("id", DataTypes::bigint().as_non_nullable()),
+                Column::new("op", DataTypes::string()),
+            ])
+            .primary_key(vec!["id".to_owned()])
+            .expect("Primary key should be valid")
+            .build()
+            .expect("Fluss schema should build");
+        writer
+            .existing
+            .lock()
+            .expect("existing tables lock should not be poisoned")
+            .insert(
+                TablePath::new("fluss", "orders"),
+                TableDescriptor::builder()
+                    .schema(schema)
+                    .build()
+                    .expect("Table descriptor should build"),
+            );
+
+        let RouteOutcome { stat, last_error } = run_async(router.route(
+            &writer,
+            vec![
+                json_message(
+                    1,
+                    r#"{"table":"fluss.orders","id":9007199254740993,"op":"u"}"#,
+                ),
+                json_message(
+                    2,
+                    r#"{"table":"fluss.orders","id":9007199254740993.0,"op":"d"}"#,
+                ),
+            ],
+        ));
+
+        assert_eq!((stat.written, stat.errors), (1, 1));
+        assert!(matches!(
+            last_error,
+            Some(Error::LossyPrimaryKey { id: 2, column, .. }) if column == "id"
+        ));
+        let batch = writer
+            .writes
+            .lock()
+            .expect("table writes lock should not be poisoned")[0]
+            .batch
+            .clone();
+        let ids = batch
+            .column_by_name("id")
+            .expect("id column should exist")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id should be Int64")
+            .values()
+            .to_vec();
+        assert_eq!(ids, [9_007_199_254_740_993]);
     }
 
     #[test]

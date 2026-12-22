@@ -248,8 +248,12 @@ as errors.
 A JSON number in an integer primary key column must fit that column exactly.
 The sink skips a message whose key is fractional, such as `42.5`, or outside
 the column's range, logs a warning, and counts it as an error. Decoding would
-otherwise truncate `42.5` to `42` and upsert or delete a different row. In a
-column outside the primary key, a fractional number is truncated.
+otherwise truncate `42.5` to `42` and upsert or delete a different row. A key
+written with a fraction or an exponent, such as `9007199254740993.0` or `1e16`,
+must be below 2^53 in magnitude, because the JSON parser stores it as a double
+and rounds larger values before the sink sees them. Write large keys as plain
+integers, such as `9007199254740993`, which the sink reads exactly. In a column
+outside the primary key, a fractional number is truncated.
 
 A `BYTES` or `BINARY(n)` column takes a JSON string of hex digits, for example
 `"00ff"`. The sink writes null in place of a value that is not such a string,
