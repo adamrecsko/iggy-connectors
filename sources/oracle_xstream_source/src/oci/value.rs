@@ -39,7 +39,10 @@ const OCI_DATE_LEN: usize = 7;
 /// Decodes the bytes of a column that is not a datetime descriptor. `None` means the type is not supported.
 pub fn decode_scalar(dtype: u16, bytes: &[u8]) -> Option<Value> {
     match dtype {
-        SQLT_CHR | SQLT_AFC => Some(Value::Text(String::from_utf8_lossy(bytes).into_owned())),
+        SQLT_CHR | SQLT_AFC => Some(
+            std::str::from_utf8(bytes)
+                .map_or(Value::InvalidText, |text| Value::Text(text.to_owned())),
+        ),
         SQLT_VNU => decode_number(bytes).map(Value::Number),
         SQLT_ODT => decode_date(bytes).map(Value::Timestamp),
         SQLT_BFLOAT => <[u8; 4]>::try_from(bytes)
@@ -263,6 +266,11 @@ mod tests {
             Some(Value::Float(-2.25))
         );
         assert_eq!(decode_scalar(112, &[]), None);
+        assert_eq!(
+            decode_scalar(SQLT_CHR, &[0x66, 0xe9]),
+            Some(Value::InvalidText),
+            "latin-1 bytes are not text that the payload can carry"
+        );
         assert_eq!(decode_scalar(SQLT_BFLOAT, &[1, 2, 3]), None);
     }
 }

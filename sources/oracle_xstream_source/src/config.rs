@@ -54,7 +54,7 @@ pub struct OracleSourceConfig {
     pub max_batch_events: Option<usize>,
     /// Delay before retrying a failed attachment.
     pub reattach_backoff: Option<String>,
-    /// Consecutive attachment attempts before the source stops.
+    /// Consecutive failed attachments or receives before the source stops.
     pub max_reattach_attempts: Option<u32>,
     /// Resume from the server's own position when the saved position is below its processed low position. That
     /// skips every change in between, so it is off by default and the connector stops instead.

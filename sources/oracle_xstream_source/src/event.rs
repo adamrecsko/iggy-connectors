@@ -132,7 +132,7 @@ fn columns_to_json(columns: Vec<Column>) -> Json {
 
 fn value_to_json(value: Value) -> Json {
     match value {
-        Value::Null | Value::Unsupported => Json::Null,
+        Value::Null | Value::Unsupported | Value::InvalidText => Json::Null,
         Value::Text(text) | Value::Timestamp(text) => Json::String(text),
         Value::Number(text) => number_to_json(text),
         Value::Float(number) => {

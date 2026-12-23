@@ -38,6 +38,9 @@ pub enum Value {
     Timestamp(String),
     /// A column type the connector does not decode (LOB, LONG, `XMLType`, INTERVAL and others).
     Unsupported,
+    /// A text column whose bytes are not valid UTF-8, although the client converts to AL32UTF8. The connector cannot
+    /// forward it as JSON text and stops at the row.
+    InvalidText,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,13 +135,15 @@ pub enum StreamError {
     },
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("the receive did not finish within {0:?}")]
+    ReceiveTimeout(Duration),
 }
 
 impl StreamError {
     pub const fn ora_code(&self) -> Option<i32> {
         match self {
             Self::Oci { code, .. } => Some(*code),
-            Self::Protocol(_) | Self::Library(_) => None,
+            Self::Protocol(_) | Self::Library(_) | Self::ReceiveTimeout(_) => None,
         }
     }
 
@@ -158,6 +163,9 @@ pub trait LcrStream: Send {
     /// columns are decoded, because decoding is most of the cost of a row.
     fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError>;
     fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError>;
+    /// The database of the first LCR of this attachment, or the one it was told to expect. Any LCR sets it, also a
+    /// commit or a skipped row.
+    fn source_database(&self) -> Option<&str>;
     /// Receives until the stream is idle, then detaches. A receive that last returned an LCR is still
     /// active, and Oracle refuses to detach it (ORA-03127).
     fn detach(&mut self) -> Result<(), StreamError>;
@@ -184,6 +192,16 @@ pub struct Drained {
 pub enum Unsupported {
     #[error("unsupported column type in {table}.{column}")]
     Column { table: String, column: String },
+    #[error(
+        "invalid UTF-8 in {table}.{column} of transaction {transaction_id}: the value cannot be decoded as text and the \
+         connector stops at this row. Oracle replays the same bytes from its redo, so changing the live row does not help. \
+         Capture only the other tables with the `tables` setting, which skips every change of an excluded table"
+    )]
+    InvalidText {
+        table: String,
+        column: String,
+        transaction_id: String,
+    },
     #[error("unsupported row command {command} on {table}")]
     Command { table: String, command: String },
     #[error(
@@ -303,10 +321,22 @@ fn unsupported_column(row: &RowChange) -> Option<Unsupported> {
     row.old
         .iter()
         .chain(&row.new)
-        .find(|column| column.value == Value::Unsupported)
-        .map(|column| Unsupported::Column {
-            table: row.table.clone(),
-            column: column.name.clone(),
+        .find_map(|column| match column.value {
+            Value::Unsupported => Some(Unsupported::Column {
+                table: row.table.clone(),
+                column: column.name.clone(),
+            }),
+            Value::InvalidText => Some(Unsupported::InvalidText {
+                table: row.table.clone(),
+                column: column.name.clone(),
+                transaction_id: row.transaction_id.clone(),
+            }),
+            Value::Null
+            | Value::Text(_)
+            | Value::Number(_)
+            | Value::Float(_)
+            | Value::Binary(_)
+            | Value::Timestamp(_) => None,
         })
 }
 
@@ -328,6 +358,16 @@ pub mod testing {
         processed: ProcessedPositions,
         receive_delay: Duration,
         detached: Arc<AtomicBool>,
+        source_database: Option<String>,
+        dropped: Arc<AtomicBool>,
+        drop_delay: Duration,
+    }
+
+    impl Drop for ScriptedStream {
+        fn drop(&mut self) {
+            std::thread::sleep(self.drop_delay);
+            self.dropped.store(true, Ordering::SeqCst);
+        }
     }
 
     impl ScriptedStream {
@@ -338,12 +378,25 @@ pub mod testing {
                 processed: Arc::clone(&processed),
                 receive_delay: Duration::ZERO,
                 detached: Arc::default(),
+                source_database: None,
+                dropped: Arc::default(),
+                drop_delay: Duration::ZERO,
             };
             (stream, processed)
         }
 
         pub fn detached(&self) -> Arc<AtomicBool> {
             Arc::clone(&self.detached)
+        }
+
+        pub fn dropped(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.dropped)
+        }
+
+        /// The teardown of the stream takes this long, so a reply before it ends shows as a flag that is still unset.
+        pub fn with_drop_delay(mut self, delay: Duration) -> Self {
+            self.drop_delay = delay;
+            self
         }
 
         pub fn with_receive_delay(mut self, delay: Duration) -> Self {
@@ -355,7 +408,11 @@ pub mod testing {
     impl LcrStream for ScriptedStream {
         fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
             std::thread::sleep(self.receive_delay);
-            match self.script.pop_front().unwrap_or(Ok(Received::Idle)) {
+            let next = self.script.pop_front().unwrap_or(Ok(Received::Idle));
+            if matches!(next, Ok(ref received) if *received != Received::Idle) {
+                self.source_database = Some(TEST_DATABASE.to_owned());
+            }
+            match next {
                 Ok(Received::Row(row)) if !wanted(&row.table) => Ok(Received::Skipped),
                 Ok(Received::UnsupportedCommand { table, .. }) if !wanted(&table) => {
                     Ok(Received::Skipped)
@@ -370,6 +427,10 @@ pub mod testing {
         fn set_processed_low_position(&mut self, position: &[u8]) -> Result<(), StreamError> {
             self.processed.lock().expect("lock").push(position.to_vec());
             Ok(())
+        }
+
+        fn source_database(&self) -> Option<&str> {
+            self.source_database.as_deref()
         }
 
         fn detach(&mut self) -> Result<(), StreamError> {
@@ -587,6 +648,31 @@ mod tests {
     }
 
     #[test]
+    fn given_invalid_text_column_when_draining_should_name_the_utf8_failure_and_not_the_type() {
+        let mut row = insert("APP.DOCS", "1.1.1", 1);
+        if let Received::Row(change) = &mut row {
+            change.new.push(column("TITLE", Value::InvalidText));
+        }
+        let drained = drain(vec![row], 100, &TableFilter::default()).expect("drain");
+        let blocked = drained.blocked.expect("blocked");
+        assert_eq!(
+            blocked,
+            Unsupported::InvalidText {
+                table: "APP.DOCS".to_owned(),
+                column: "TITLE".to_owned(),
+                transaction_id: "1.1.1".to_owned(),
+            }
+        );
+        let message = blocked.to_string();
+        assert!(
+            message.contains("invalid UTF-8")
+                && message.contains("1.1.1")
+                && message.contains("`tables`"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn given_unsupported_column_after_a_commit_when_draining_should_keep_only_the_committed_changes()
      {
         let mut bad = insert("APP.DOCS", "2.2.2", 3);
@@ -644,7 +730,8 @@ mod tests {
             budget: Duration::from_millis(30),
         };
         let first = drain_batch(&mut stream, short, &filter).expect("first drain");
-        assert_eq!(first, Drained::default());
+        assert!(first.changes.is_empty() && first.last_commit.is_none() && first.blocked.is_none());
+        assert_eq!(stream.source_database(), Some("PDB1"));
         let second = drain_batch(&mut stream, short, &filter).expect("second drain");
         let third = drain_batch(&mut stream, limits(100), &filter).expect("third drain");
         assert_eq!(second.last_commit.or(third.last_commit), Some(vec![9]));

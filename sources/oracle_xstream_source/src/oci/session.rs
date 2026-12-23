@@ -690,6 +690,10 @@ impl Session {
 }
 
 impl LcrStream for Session {
+    fn source_database(&self) -> Option<&str> {
+        (!self.source_database.is_empty()).then_some(self.source_database.as_str())
+    }
+
     fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Received, StreamError> {
         let mut lcr: Handle = null_mut();
         let (mut lcr_type, mut flags) = (0u8, 0u64);

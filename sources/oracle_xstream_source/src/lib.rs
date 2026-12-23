@@ -24,8 +24,8 @@ mod state;
 mod stream;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ use iggy_connector_sdk::source::SourceBatchResult;
 use iggy_connector_sdk::{
     ConnectorState, Error, ProducedMessage, ProducedMessages, Schema, Source, source_connector,
 };
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{sleep, timeout};
 use tracing::{debug, error, info, warn};
 
@@ -43,17 +43,36 @@ use config::Settings;
 use event::{StagedMessage, build_message};
 use oci::{Client, Session};
 use state::{STATE_VERSION, State};
-use stream::{Change, Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
+use stream::{Drained, LcrStream, Limits, StreamError, TableFilter, drain_batch};
 
 source_connector!(OracleSource);
 
 const CONNECTOR_NAME: &str = "Oracle source";
 const HEADER_TABLE: &str = "table";
 const HEADER_OPERATION: &str = "op";
-/// A receive blocked on a dead connection never ends, so `close` stops waiting for it after this long. The limit is
-/// above the detach drain limit of the session, so a receive that is merely finishing is still awaited.
-const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// A receive that does not end, such as the drain of a very large transaction, must not block `open`,
+/// `set_low_position` and `close` for ever, so they stop waiting for it after this long. `poll` waits this long on top
+/// of its `poll_budget`. The limit is above the detach drain limit of the session, so a receive that is merely
+/// finishing is still awaited.
+const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 type BoxedStream = Box<dyn LcrStream>;
+/// What a receive produced: the drained batch or the failure, and the source database that the stream bound.
+type Outcome = (Result<Drained, StreamError>, Option<String>);
+
+/// What `OracleSource::accept` made of a receive.
+enum Accepted {
+    Batch(ProducedMessages),
+    /// The receive failed. It counts toward the attempt limit.
+    ReceiveFailed(Error),
+    /// The rows cannot be sent and the source is set to stop, so the session must go.
+    Unstageable,
+}
+
+/// Plain mutexes guard the state that `accept` writes. No guard lives across an await, so the section that takes the
+/// drained rows and stages them has no point where a cancelled poll could stop it.
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Stages committed Oracle changes until the runtime acknowledges the batch.
 pub struct OracleSource {
@@ -61,17 +80,25 @@ pub struct OracleSource {
     config: Arc<OracleSourceConfig>,
     settings: Result<Settings, Error>,
     filter: Arc<TableFilter>,
-    state: Mutex<State>,
+    state: std::sync::Mutex<State>,
     /// A saved state was handed over but could not be decoded, so `state` is a fresh one.
     state_unreadable: bool,
-    staged: Mutex<Option<Staged>>,
+    staged: std::sync::Mutex<Option<Staged>>,
     session: Arc<Mutex<Option<BoxedStream>>>,
+    /// Set by `close` under the lock of `session`. A task that ends after it detaches its session and does not store it,
+    /// because nothing would ever find it there.
+    closed: Arc<AtomicBool>,
     /// Held by a receive task for as long as it runs, even when the poll that started it was cancelled, so that
     /// `close` can wait for it.
     receiving: Arc<Mutex<()>>,
-    fatal: Mutex<Option<Error>>,
+    /// The result of the last receive until a poll takes it. A receive task writes it before it ends, so a poll that
+    /// was cancelled meanwhile does not lose the rows that the task drained: the session has moved past them, and only
+    /// the next poll can still hand them out. Each open has its own slot, so a worker that outlived a close cannot
+    /// leave rows of its old session in the slot of the new one.
+    unclaimed: Arc<std::sync::Mutex<Option<Outcome>>>,
+    fatal: std::sync::Mutex<Option<Error>>,
     receive_failures: AtomicU32,
-    close_wait: Duration,
+    receive_wait: Duration,
     client: Option<Arc<Client>>,
 }
 
@@ -119,14 +146,16 @@ impl OracleSource {
             state_unreadable: state_given && restored.is_none(),
             settings: config.settings(),
             filter: Arc::new(TableFilter::new(config.tables.as_deref().unwrap_or(&[]))),
-            state: Mutex::new(restored.unwrap_or(fresh)),
+            state: std::sync::Mutex::new(restored.unwrap_or(fresh)),
             config: Arc::new(config),
-            staged: Mutex::new(None),
+            staged: std::sync::Mutex::new(None),
             session: Arc::new(Mutex::new(None)),
+            closed: Arc::new(AtomicBool::new(false)),
             receiving: Arc::new(Mutex::new(())),
-            fatal: Mutex::new(None),
+            unclaimed: Arc::new(std::sync::Mutex::new(None)),
+            fatal: std::sync::Mutex::new(None),
             receive_failures: AtomicU32::new(0),
-            close_wait: CLOSE_WAIT_TIMEOUT,
+            receive_wait: RECEIVE_WAIT_TIMEOUT,
             client: None,
         }
     }
@@ -150,7 +179,7 @@ impl OracleSource {
                 self.id
             );
         }
-        let state = self.state.get_mut();
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
         if state.version != STATE_VERSION {
             return Err(Error::InitError(format!(
                 "saved state has version {}, this connector reads version {STATE_VERSION}",
@@ -166,29 +195,41 @@ impl OracleSource {
         Ok(())
     }
 
-    #[expect(
-        clippy::significant_drop_in_scrutinee,
-        reason = "The slot stays locked until the session is taken"
-    )]
-    async fn take_session(&self) -> Result<BoxedStream, Error> {
-        if let Some(session) = self.session.lock().await.take() {
-            return Ok(session);
+    /// The caller holds `receiving` first, so `close` waits for an attach that a cancelled poll left running.
+    async fn take_session(
+        &self,
+        receiving: OwnedMutexGuard<()>,
+    ) -> Result<(OwnedMutexGuard<()>, BoxedStream), Error> {
+        let stored = self.session.lock().await.take();
+        if let Some(session) = stored {
+            return Ok((receiving, session));
         }
-        self.connect().await
+        // The slot lock must be free here: the attach task stores its session in the slot.
+        let receiving = self.connect(receiving).await?;
+        let attached = self.session.lock().await.take();
+        let session = attached.ok_or_else(|| {
+            Error::Connection(
+                "the attach stored no session, because the source was closed".to_owned(),
+            )
+        })?;
+        Ok((receiving, session))
     }
 
     /// A saved position below the server's processed low position stops the connector, because resuming from the
     /// server's own start skips the changes in between. `allow_position_reset` accepts that skip.
     /// Every other failure is retried with a backoff, because a restarting database, a stale session or a stopped
     /// outbound server all clear by themselves. A rejected login is not retried: it cannot succeed and can lock the
-    /// account.
-    async fn connect(&self) -> Result<BoxedStream, Error> {
+    /// account. The attached session is stored in `self.session`, and the `receiving` guard comes back with it.
+    async fn connect(
+        &self,
+        mut receiving: OwnedMutexGuard<()>,
+    ) -> Result<OwnedMutexGuard<()>, Error> {
         let settings = self.settings()?;
         let Some(client) = &self.client else {
             return Err(Error::InitError("the source is not open".to_owned()));
         };
         let (mut position, database) = {
-            let state = self.state.lock().await;
+            let state = locked(&self.state);
             (
                 state.last_acked_position.clone(),
                 state.source_database.clone(),
@@ -203,12 +244,17 @@ impl OracleSource {
                 position.clone(),
                 database.clone(),
             );
-            let outcome = blocking("attach", move || {
-                Session::connect(client, &config, from.as_deref(), database.as_deref())
+            let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
+            let (guard, outcome) = blocking("attach", move || {
+                let outcome =
+                    Session::connect(client, &config, from.as_deref(), database.as_deref())
+                        .map(|session| store_session(&slot, &closed, Box::new(session)));
+                (receiving, outcome)
             })
             .await?;
+            receiving = guard;
             let error = match outcome {
-                Ok(session) => return Ok(Box::new(session)),
+                Ok(()) => return Ok(receiving),
                 Err(error) => error,
             };
             if error.is_position_below_low_position() && position.is_some() {
@@ -239,7 +285,126 @@ impl OracleSource {
         }
     }
 
-    async fn stage(&self, drained: Drained) -> Result<ProducedMessages, Error> {
+    fn bind_database(&self, bound: Option<String>) {
+        let Some(database) = bound else {
+            return;
+        };
+        let mut state = locked(&self.state);
+        if state.source_database.is_none() {
+            state.source_database = Some(database);
+        }
+    }
+
+    /// The result that a cancelled poll left, or else the result of a new receive. The error is a failed attach.
+    async fn next_outcome(
+        &self,
+        settings: &Settings,
+        receiving: OwnedMutexGuard<()>,
+    ) -> Result<Outcome, Error> {
+        let unclaimed = locked(&self.unclaimed).take();
+        if let Some(unclaimed) = unclaimed {
+            return Ok(unclaimed);
+        }
+        let (receiving, session) = self.take_session(receiving).await?;
+        let limits = Limits {
+            max_events: settings.max_batch_events,
+            budget: settings.poll_budget,
+        };
+        Ok(self.receive(receiving, session, limits).await)
+    }
+
+    async fn receive(
+        &self,
+        receiving: OwnedMutexGuard<()>,
+        session: BoxedStream,
+        limits: Limits,
+    ) -> Outcome {
+        let filter = Arc::clone(&self.filter);
+        let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
+        let unclaimed = Arc::clone(&self.unclaimed);
+        let bind_pending = locked(&self.state).source_database.is_none();
+        let bound_wait = limits.budget.saturating_add(self.receive_wait);
+        let task = tokio::task::spawn_blocking(move || {
+            let _receiving = receiving;
+            let mut session = session;
+            let outcome = drain_batch(session.as_mut(), limits, &filter);
+            // Read before a failed session is dropped: a receive that fails after the first record has bound the
+            // stream must not lose the database, or the next session would accept a change of another one.
+            let bound = bind_pending
+                .then(|| session.source_database().map(str::to_owned))
+                .flatten();
+            // A live session is stored here, never returned from the task: when shutdown cancels the poll, a
+            // session in the discarded result would be dropped on an async thread, which makes network calls. `close`
+            // finds the stored session and detaches it. The rows go to `unclaimed` and not to the return value, because
+            // the session has moved past them and nothing replays them. A failed session ends here, before the task
+            // returns, so its teardown cannot overlap the attach of the next poll.
+            if outcome.is_ok() {
+                store_session(&slot, &closed, session);
+            } else {
+                drop(session);
+            }
+            *locked(&unclaimed) = Some((outcome, bound));
+        });
+        // A receive that stalls keeps its guard and its result goes to `unclaimed` when it ends, so a later poll
+        // still delivers the rows. Waiting longer here would hold the first poll for as long as the stall lasts.
+        let Ok(ended) = timeout(bound_wait, task).await else {
+            return (Err(StreamError::ReceiveTimeout(bound_wait)), None);
+        };
+        locked(&self.unclaimed).take().unwrap_or_else(|| {
+            let reason = match ended {
+                Ok(()) => "the receive task left no result".to_owned(),
+                Err(error) => format!("the receive task failed: {error}"),
+            };
+            (Err(StreamError::Protocol(reason)), None)
+        })
+    }
+
+    /// Takes over what a receive produced. It is not `async` on purpose: the session has moved past the rows, so a
+    /// cancel between taking them and staging them would lose them. Nothing here can be cancelled.
+    fn accept(
+        &self,
+        settings: &Settings,
+        outcome: Result<Drained, StreamError>,
+        bound: Option<String>,
+    ) -> Accepted {
+        self.bind_database(bound);
+        let drained = match outcome {
+            Ok(drained) => drained,
+            Err(error) => return Accepted::ReceiveFailed(Error::Connection(error.to_string())),
+        };
+        self.receive_failures.store(0, Ordering::Relaxed);
+        if let Some(blocked) = &drained.blocked {
+            let error = Error::SchemaMismatch(blocked.to_string());
+            warn!(
+                "{CONNECTOR_NAME} ID: {} will stop after this batch is acknowledged: {error}",
+                self.id
+            );
+            *locked(&self.fatal) = Some(error);
+        }
+        if settings.verbose {
+            info!(
+                "{CONNECTOR_NAME} ID: {} drained {} changes, last commit: {}",
+                self.id,
+                drained.changes.len(),
+                drained.last_commit.is_some()
+            );
+        }
+        match self.stage(drained) {
+            Ok(batch) => Accepted::Batch(batch),
+            Err(error) => {
+                // The rows are drained and cannot be sent. Dropping the session makes the next attach replay them
+                // from the saved position, and the stop keeps a later Ack from moving past them.
+                warn!(
+                    "{CONNECTOR_NAME} ID: {} could not stage a batch and will stop after this empty batch is acknowledged: {error}",
+                    self.id
+                );
+                let _: &mut Error = locked(&self.fatal).get_or_insert(error);
+                Accepted::Unstageable
+            }
+        }
+    }
+
+    fn stage(&self, drained: Drained) -> Result<ProducedMessages, Error> {
         let Drained {
             changes,
             last_commit,
@@ -248,20 +413,13 @@ impl OracleSource {
         if changes.is_empty() && last_commit.is_none() {
             return Ok(produced(Vec::new(), None));
         }
-        let first_database = changes.first().map(|change| match change {
-            Change::Row(row) => row.source_database.clone(),
-            Change::Ddl(ddl) => ddl.source_database.clone(),
-        });
         let messages = changes
             .into_iter()
             .map(build_message)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| Error::Serialization(format!("failed to build a message: {error}")))?;
-        let mut candidate = self.state.lock().await.clone();
+        let mut candidate = locked(&self.state).clone();
         candidate.messages_produced += messages.len() as u64;
-        if candidate.source_database.is_none() {
-            candidate.source_database = first_database;
-        }
         if let Some(position) = &last_commit {
             candidate.last_acked_position = Some(position.clone());
         }
@@ -282,21 +440,26 @@ impl OracleSource {
             commit_position: last_commit,
         };
         let batch = staged.to_produced();
-        *self.staged.lock().await = Some(staged);
+        *locked(&self.staged) = Some(staged);
         Ok(batch)
     }
 
     async fn try_open(&mut self) -> Result<(), Error> {
         let _: &Settings = self.settings()?;
         self.validate_state()?;
+        self.reset_for_open();
         let client = Client::load(self.config.oci_library_path.as_deref())
             .map_err(|error| Error::InitError(error.to_string()))?;
         self.client = Some(Arc::new(client));
-        let session = self
-            .connect()
+        let receiving = self
+            .lock_receiving()
             .await
             .map_err(|error| Error::InitError(error.to_string()))?;
-        *self.session.lock().await = Some(session);
+        drop(
+            self.connect(receiving)
+                .await
+                .map_err(|error| Error::InitError(error.to_string()))?,
+        );
         info!(
             "Opened {CONNECTOR_NAME} connector ID: {}, server: {}, tables: {:?}",
             self.id, self.config.outbound_server, self.config.tables
@@ -304,25 +467,81 @@ impl OracleSource {
         Ok(())
     }
 
+    /// A worker that outlived a `close` keeps the flag and the slot of its own open, so it still detaches its session
+    /// after the source is opened again, and its rows do not reach the new open.
+    fn reset_for_open(&mut self) {
+        self.closed = Arc::new(AtomicBool::new(false));
+        self.unclaimed = Arc::new(std::sync::Mutex::new(None));
+        *self
+            .staged
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self.fatal.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+        self.receive_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// A receive blocked on a dead connection keeps the guard until it ends, so every caller bounds its wait.
+    async fn lock_receiving(&self) -> Result<OwnedMutexGuard<()>, Error> {
+        timeout(self.receive_wait, Arc::clone(&self.receiving).lock_owned())
+            .await
+            .map_err(|_| {
+                Error::Connection(format!(
+                    "an earlier receive still holds the connection after {:?}",
+                    self.receive_wait
+                ))
+            })
+    }
+
+    /// A receive that failed or never got the connection counts toward `max_reattach_attempts`. After the last attempt
+    /// the source stops, so a worker that never ends cannot keep `poll` failing for ever.
+    async fn receive_failed(
+        &self,
+        settings: &Settings,
+        error: Error,
+    ) -> Result<ProducedMessages, Error> {
+        let failures = self.receive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        warn!(
+            "Receive failed for {CONNECTOR_NAME} ID: {} ({failures} of {} in a row): {error}",
+            self.id, settings.max_reattach_attempts
+        );
+        if failures >= settings.max_reattach_attempts {
+            *locked(&self.fatal) = Some(error);
+            return Ok(produced(Vec::new(), None));
+        }
+        sleep(settings.reattach_backoff).await;
+        Err(error)
+    }
+
     async fn set_low_position(&self, position: Vec<u8>) {
-        let Some(mut session) = self.session.lock().await.take() else {
-            return;
-        };
-        let outcome = blocking("low position", move || {
-            let result = session.set_processed_low_position(&position);
-            (session, result)
-        })
-        .await;
-        match outcome {
-            Ok((updated, Ok(()))) => *self.session.lock().await = Some(updated),
-            Ok((failed, Err(error))) => {
+        let receiving = match self.lock_receiving().await {
+            Ok(receiving) => receiving,
+            Err(error) => {
                 warn!(
                     "Failed to set the processed low position of {CONNECTOR_NAME} ID: {}, \
                      Oracle keeps the redo until a later acknowledgement moves it: {error}",
                     self.id
                 );
-                drop_blocking(failed).await;
+                return;
             }
+        };
+        let Some(mut session) = self.session.lock().await.take() else {
+            return;
+        };
+        let (slot, closed) = (Arc::clone(&self.session), Arc::clone(&self.closed));
+        let outcome = blocking("low position", move || {
+            let _receiving = receiving;
+            session.set_processed_low_position(&position)?;
+            store_session(&slot, &closed, session);
+            Ok::<(), StreamError>(())
+        })
+        .await;
+        match outcome {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(
+                "Failed to set the processed low position of {CONNECTOR_NAME} ID: {}, \
+                 Oracle keeps the redo until a later acknowledgement moves it: {error}",
+                self.id
+            ),
             Err(error) => warn!("{CONNECTOR_NAME} ID: {} {error}", self.id),
         }
     }
@@ -349,105 +568,45 @@ impl Source for OracleSource {
 
     #[expect(
         clippy::significant_drop_in_scrutinee,
-        reason = "The session slot stays locked through disposal of a failed session"
+        clippy::significant_drop_tightening,
+        reason = "The session slot stays locked through disposal of a failed session, and the receive guard is held until the receive task ends"
     )]
     async fn poll(&self) -> Result<ProducedMessages, Error> {
         let settings = self.settings()?;
-        if let Some(staged) = self.staged.lock().await.as_ref() {
+        if let Some(staged) = locked(&self.staged).as_ref() {
             return Ok(staged.to_produced());
         }
-        if let Some(error) = self.fatal.lock().await.clone() {
+        if let Some(error) = locked(&self.fatal).clone() {
             return Err(error);
         }
-        let session = match self.take_session().await {
-            Ok(session) => session,
+        let receiving = match self.lock_receiving().await {
+            Ok(receiving) => receiving,
+            Err(error) => return self.receive_failed(settings, error).await,
+        };
+        let (outcome, bound) = match self.next_outcome(settings, receiving).await {
+            Ok(outcome) => outcome,
             Err(error) => {
                 warn!(
                     "{CONNECTOR_NAME} ID: {} could not attach and will stop after this empty batch is acknowledged: {error}",
                     self.id
                 );
-                *self.fatal.lock().await = Some(error);
+                *locked(&self.fatal) = Some(error);
                 return Ok(produced(Vec::new(), None));
             }
         };
-        let limits = Limits {
-            max_events: settings.max_batch_events,
-            budget: settings.poll_budget,
-        };
-        let filter = Arc::clone(&self.filter);
-        let receiving = Arc::clone(&self.receiving).lock_owned().await;
-        let slot = Arc::clone(&self.session);
-        let (reply, result) = oneshot::channel();
-        drop(tokio::task::spawn_blocking(move || {
-            let _receiving = receiving;
-            let mut session = session;
-            let outcome = drain_batch(session.as_mut(), limits, &filter);
-            // A live session is stored here, never sent through the channel: when shutdown cancels the poll, a
-            // session still in the channel would be dropped on an async thread, which makes network calls. `close`
-            // finds the stored session and detaches it. Nothing was acknowledged, so the rows are dropped.
-            if outcome.is_ok() {
-                *slot.blocking_lock() = Some(session);
-            }
-            drop(reply.send(outcome));
-        }));
-        let outcome = result.await.unwrap_or_else(|_| {
-            Err(StreamError::Protocol(
-                "the receive task ended without a result".to_owned(),
-            ))
-        });
-        match outcome {
-            Ok(drained) => {
-                self.receive_failures.store(0, Ordering::Relaxed);
-                if let Some(blocked) = &drained.blocked {
-                    let error = Error::SchemaMismatch(blocked.to_string());
-                    warn!(
-                        "{CONNECTOR_NAME} ID: {} will stop after this batch is acknowledged: {error}",
-                        self.id
-                    );
-                    *self.fatal.lock().await = Some(error);
-                }
-                if settings.verbose {
-                    info!(
-                        "{CONNECTOR_NAME} ID: {} drained {} changes, last commit: {}",
-                        self.id,
-                        drained.changes.len(),
-                        drained.last_commit.is_some()
-                    );
-                }
-                let batch = match self.stage(drained).await {
-                    Ok(batch) => batch,
-                    Err(error) => {
-                        // The rows are drained and cannot be sent. Dropping the session makes the next attach replay
-                        // them from the saved position, and the stop keeps a later Ack from moving past them.
-                        warn!(
-                            "{CONNECTOR_NAME} ID: {} could not stage a batch and will stop after this empty batch is acknowledged: {error}",
-                            self.id
-                        );
-                        if let Some(failed) = self.session.lock().await.take() {
-                            drop_blocking(failed).await;
-                        }
-                        let _: &mut Error = self.fatal.lock().await.get_or_insert(error);
-                        return Ok(produced(Vec::new(), None));
-                    }
-                };
+        match self.accept(settings, outcome, bound) {
+            Accepted::Batch(batch) => {
                 if batch.messages.is_empty() && batch.state.is_none() {
                     sleep(settings.poll_interval).await;
                 }
                 Ok(batch)
             }
-            Err(error) => {
-                let failures = self.receive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                warn!(
-                    "Receive failed for {CONNECTOR_NAME} ID: {} ({failures} of {} in a row): {error}",
-                    self.id, settings.max_reattach_attempts
-                );
-                let error = Error::Connection(error.to_string());
-                if failures >= settings.max_reattach_attempts {
-                    *self.fatal.lock().await = Some(error);
-                    return Ok(produced(Vec::new(), None));
+            Accepted::ReceiveFailed(error) => self.receive_failed(settings, error).await,
+            Accepted::Unstageable => {
+                if let Some(failed) = self.session.lock().await.take() {
+                    drop_blocking(failed).await;
                 }
-                sleep(settings.reattach_backoff).await;
-                Err(error)
+                Ok(produced(Vec::new(), None))
             }
         }
     }
@@ -459,14 +618,14 @@ impl Source for OracleSource {
     async fn on_batch_result(&self, result: SourceBatchResult) -> Result<(), Error> {
         match result {
             SourceBatchResult::Ack => {
-                let staged = self.staged.lock().await.take();
+                let staged = locked(&self.staged).take();
                 if let Some(staged) = staged {
-                    *self.state.lock().await = staged.candidate;
+                    *locked(&self.state) = staged.candidate;
                     if let Some(position) = staged.commit_position {
                         self.set_low_position(position).await;
                     }
                 }
-                if let Some(error) = self.fatal.lock().await.clone() {
+                if let Some(error) = locked(&self.fatal).clone() {
                     return Err(error);
                 }
             }
@@ -475,8 +634,8 @@ impl Source for OracleSource {
                     "Batch of {CONNECTOR_NAME} ID: {} was not delivered, it will be sent again",
                     self.id
                 );
-                let nothing_staged = self.staged.lock().await.is_none();
-                let fatal = self.fatal.lock().await.clone();
+                let nothing_staged = locked(&self.staged).is_none();
+                let fatal = locked(&self.fatal).clone();
                 if let Some(error) = fatal.filter(|_| nothing_staged) {
                     return Err(error);
                 }
@@ -487,16 +646,18 @@ impl Source for OracleSource {
 
     #[expect(
         clippy::significant_drop_in_scrutinee,
-        clippy::significant_drop_tightening,
         reason = "Shutdown serializes detach and the final state report"
     )]
     async fn close(&mut self) -> Result<(), Error> {
-        let Ok(_no_receive_in_flight) = timeout(self.close_wait, self.receiving.lock()).await
+        {
+            let _slot = self.session.lock().await;
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        let Ok(_no_receive_in_flight) = timeout(self.receive_wait, self.receiving.lock()).await
         else {
             warn!(
-                "{CONNECTOR_NAME} ID: {} is still receiving after {:?}, closing without a detach. \
-                 Set a network timeout so that a lost connection ends the receive",
-                self.id, self.close_wait
+                "{CONNECTOR_NAME} ID: {} is still receiving after {:?}, closing without a detach, and the receive detaches its session when it ends",
+                self.id, self.receive_wait
             );
             return Ok(());
         };
@@ -509,10 +670,10 @@ impl Source for OracleSource {
                 Err(error) => warn!("{CONNECTOR_NAME} ID: {} {error}", self.id),
             }
         }
-        let state = self.state.lock().await;
         info!(
             "Closed {CONNECTOR_NAME} connector ID: {}, total produced: {}",
-            self.id, state.messages_produced
+            self.id,
+            locked(&self.state).messages_produced
         );
         Ok(())
     }
@@ -562,6 +723,20 @@ async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(task)
         .await
         .map_err(|error| Error::Connection(format!("{task_name} task failed: {error}")))
+}
+
+/// Runs on a blocking thread. A session that ends after `close` is detached here, because `close` has already looked
+/// into the slot. The flag is read under the lock of the slot, the same lock that `close` holds when it sets the flag.
+fn store_session(slot: &Mutex<Option<BoxedStream>>, closed: &AtomicBool, mut session: BoxedStream) {
+    let mut slot = slot.blocking_lock();
+    if !closed.load(Ordering::SeqCst) {
+        *slot = Some(session);
+        return;
+    }
+    drop(slot);
+    if let Err(error) = session.detach() {
+        warn!("Detach of a session that ended after close failed: {error}");
+    }
 }
 
 async fn drop_blocking(session: BoxedStream) {
@@ -638,7 +813,7 @@ mod tests {
     async fn given_saved_state_when_opening_should_restore_position_and_counter() {
         let stored = state_with(STATE_VERSION, "IGGY_XOUT", Some(vec![1, 2, 3]), 500);
         let source = OracleSource::new(1, test_config(), Some(stored));
-        let state = source.state.lock().await;
+        let state = locked(&source.state);
         assert_eq!(state.messages_produced, 500);
         assert_eq!(state.last_acked_position, Some(vec![1, 2, 3]));
     }
@@ -646,7 +821,7 @@ mod tests {
     #[tokio::test]
     async fn given_no_state_when_opening_should_start_fresh() {
         let source = OracleSource::new(1, test_config(), None);
-        let state = source.state.lock().await;
+        let state = locked(&source.state);
         assert_eq!(*state, State::new("IGGY_XOUT"));
     }
 
@@ -657,7 +832,7 @@ mod tests {
             test_config(),
             Some(ConnectorState(b"not valid msgpack".to_vec())),
         );
-        assert_eq!(*source.state.lock().await, State::new("IGGY_XOUT"));
+        assert_eq!(*locked(&source.state), State::new("IGGY_XOUT"));
     }
 
     #[test]
@@ -824,7 +999,7 @@ mod tests {
         assert_eq!(persisted.last_acked_position, Some(vec![7]));
         assert_eq!(persisted.messages_produced, 2);
         assert_eq!(
-            source.state.lock().await.messages_produced,
+            locked(&source.state).messages_produced,
             0,
             "polling must not commit state"
         );
@@ -838,11 +1013,13 @@ mod tests {
             .on_batch_result(SourceBatchResult::Ack)
             .await
             .expect("ack");
-        let state = source.state.lock().await;
-        assert_eq!(state.messages_produced, 2);
-        assert_eq!(state.last_acked_position, Some(vec![7]));
+        {
+            let state = locked(&source.state);
+            assert_eq!(state.messages_produced, 2);
+            assert_eq!(state.last_acked_position, Some(vec![7]));
+        }
         assert_eq!(*processed.lock().expect("lock"), vec![vec![7u8]]);
-        assert!(source.staged.lock().await.is_none());
+        assert!(locked(&source.staged).is_none());
         assert!(
             source.session.lock().await.is_some(),
             "the session must survive an ack"
@@ -870,7 +1047,7 @@ mod tests {
             first.state.map(|state| state.0),
             second.state.map(|state| state.0)
         );
-        assert_eq!(source.state.lock().await.messages_produced, 0);
+        assert_eq!(locked(&source.state).messages_produced, 0);
         assert!(
             processed.lock().expect("lock").is_empty(),
             "a nack must not move the low position"
@@ -887,7 +1064,7 @@ mod tests {
             .on_batch_result(SourceBatchResult::Ack)
             .await
             .expect("ack");
-        assert_eq!(source.state.lock().await.last_acked_position, Some(vec![9]));
+        assert_eq!(locked(&source.state).last_acked_position, Some(vec![9]));
         assert_eq!(*processed.lock().expect("lock"), vec![vec![9u8]]);
     }
 
@@ -1019,6 +1196,11 @@ mod tests {
         let source = OracleSource::new(1, test_config(), None);
         let batch = source.poll().await.expect("an empty batch");
         assert!(batch.messages.is_empty());
+        assert!(locked(&source.fatal).is_some());
+        assert!(
+            source.receiving.try_lock().is_ok(),
+            "a failed attach must not keep the receive lock"
+        );
         let stop = source
             .on_batch_result(SourceBatchResult::Ack)
             .await
@@ -1046,6 +1228,23 @@ mod tests {
             .await
             .expect_err("the ack stops the source");
         assert!(matches!(stop, Error::Connection(_)), "{stop:?}");
+    }
+
+    #[tokio::test]
+    async fn given_receive_failing_after_a_skipped_record_when_polling_should_keep_the_bound_database()
+     {
+        let failure = StreamError::Oci {
+            operation: "OCIXStreamOutLCRReceive",
+            code: 3113,
+            message: "end-of-file on communication channel".to_owned(),
+        };
+        let (source, _) = source_with(vec![Ok(Received::Skipped), Err(failure)]).await;
+        source.poll().await.expect_err("the receive fails");
+        assert_eq!(
+            locked(&source.state).source_database.as_deref(),
+            Some("PDB1"),
+            "the failed session took the database with it"
+        );
     }
 
     #[tokio::test]
@@ -1087,9 +1286,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_receive_that_does_not_return_when_closing_should_give_up_after_the_wait_limit() {
+    async fn given_receive_that_does_not_return_when_closing_should_give_up_and_detach_the_late_session()
+     {
         let mut source = OracleSource::new(1, test_config(), None);
-        source.close_wait = Duration::from_millis(50);
+        source.receive_wait = Duration::from_millis(50);
         let stream = ScriptedStream::new(Vec::new())
             .0
             .with_receive_delay(Duration::from_millis(600));
@@ -1104,6 +1304,179 @@ mod tests {
             !detached.load(Ordering::SeqCst),
             "the session is held by the blocked receive"
         );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !detached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the receive that ended after close must detach its session"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            source.session.lock().await.is_none(),
+            "a session that ended after close must not stay in the slot"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_cancelled_poll_when_its_receive_ends_later_should_deliver_the_drained_rows_to_the_next_poll()
+     {
+        let mut config = test_config();
+        config.max_batch_events = Some(1);
+        let source = OracleSource::new(1, config, None);
+        let script = vec![
+            Ok(insert("APP.T", "1.1.1", 1)),
+            Ok(commit(7)),
+            Ok(insert("APP.T", "2.2.2", 2)),
+            Ok(commit(8)),
+        ];
+        let stream = ScriptedStream::new(script)
+            .0
+            .with_receive_delay(Duration::from_millis(100));
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+        sleep(Duration::from_millis(600)).await;
+        let batch = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the next poll returns")
+            .expect("batch");
+        assert_eq!(batch.messages.len(), 1);
+        let payload = String::from_utf8_lossy(&batch.messages[0].payload);
+        assert!(
+            payload.contains("1.1.1"),
+            "the row that the cancelled poll drained was lost: {payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_stalls_in_the_first_poll_should_fail_then_deliver_its_rows_later() {
+        let mut config = test_config();
+        config.poll_budget = Some("50ms".to_owned());
+        let mut source = OracleSource::new(1, config, None);
+        source.receive_wait = Duration::from_millis(50);
+        let script = vec![Ok(insert("APP.T", "1.1.1", 1)), Ok(commit(7))];
+        let stream = ScriptedStream::new(script)
+            .0
+            .with_receive_delay(Duration::from_millis(300));
+        *source.session.lock().await = Some(Box::new(stream));
+        let started = std::time::Instant::now();
+        let error = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the poll must give up on the stalled receive")
+            .expect_err("the stalled receive counts as a failure");
+        assert!(matches!(error, Error::Connection(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        sleep(Duration::from_millis(800)).await;
+        let batch = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the next poll returns")
+            .expect("batch");
+        assert_eq!(batch.messages.len(), 1, "the late rows must not be lost");
+    }
+
+    #[tokio::test]
+    async fn given_poll_budget_of_the_largest_duration_when_polling_should_not_overflow_the_receive_bound()
+     {
+        let mut config = test_config();
+        config.poll_budget = Some("18446744073709551615s".to_owned());
+        let source = OracleSource::new(1, config, None);
+        *source.session.lock().await = Some(Box::new(ScriptedStream::new(Vec::new()).0));
+        let batch = timeout(Duration::from_secs(5), source.poll())
+            .await
+            .expect("the poll returns")
+            .expect("batch");
+        assert!(batch.messages.is_empty());
+    }
+
+    async fn source_with_receive_in_flight() -> OracleSource {
+        let mut source = OracleSource::new(1, test_config(), None);
+        source.receive_wait = Duration::from_millis(50);
+        let stream = ScriptedStream::new(Vec::new())
+            .0
+            .with_receive_delay(Duration::from_millis(1500));
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+        source
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_does_not_return_when_polling_should_fail_after_the_wait() {
+        let source = source_with_receive_in_flight().await;
+        let started = std::time::Instant::now();
+        let error = source.poll().await.expect_err("the poll must give up");
+        assert!(matches!(error, Error::Connection(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_never_returns_when_polling_repeatedly_should_stop_after_the_attempt_limit()
+     {
+        let source = source_with_receive_in_flight().await;
+        let attempts = source.config.max_reattach_attempts.expect("limit");
+        for _ in 1..attempts {
+            assert!(source.poll().await.is_err());
+        }
+        let stop_batch = source
+            .poll()
+            .await
+            .expect("the last attempt ends with an empty batch");
+        assert!(stop_batch.messages.is_empty());
+        let stopped = source
+            .poll()
+            .await
+            .expect_err("the source must stay stopped");
+        assert!(matches!(stopped, Error::Connection(_)), "{stopped:?}");
+    }
+
+    #[tokio::test]
+    async fn given_receive_that_does_not_return_when_setting_low_position_should_give_up() {
+        let source = source_with_receive_in_flight().await;
+        let started = std::time::Instant::now();
+        source.set_low_position(vec![1]).await;
+        assert!(started.elapsed() < Duration::from_millis(1000));
+    }
+
+    #[tokio::test]
+    async fn given_close_that_gave_up_when_reopening_should_still_detach_the_late_session() {
+        let mut source = OracleSource::new(1, test_config(), None);
+        source.receive_wait = Duration::from_millis(50);
+        let stream = ScriptedStream::new(Vec::new())
+            .0
+            .with_receive_delay(Duration::from_millis(600));
+        let detached = stream.detached();
+        *source.session.lock().await = Some(Box::new(stream));
+        let cancelled = timeout(Duration::from_millis(10), source.poll()).await;
+        assert!(cancelled.is_err(), "the poll must still be running");
+        source.close().await.expect("close");
+        source.reset_for_open();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !detached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker of the closed open must detach its session"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            source.session.lock().await.is_none(),
+            "the late session must not take the slot of the new open"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_source_that_stopped_when_reopening_should_start_without_the_old_batch_and_failures()
+     {
+        let mut source = OracleSource::new(1, test_config(), None);
+        *source.session.lock().await = Some(Box::new(ScriptedStream::new(two_row_transaction()).0));
+        source.poll().await.expect("poll");
+        *locked(&source.fatal) = Some(Error::Connection("stopped".to_owned()));
+        source.receive_failures.store(2, Ordering::Relaxed);
+        source.reset_for_open();
+        assert!(locked(&source.staged).is_none());
+        assert!(locked(&source.fatal).is_none());
+        assert_eq!(source.receive_failures.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -1189,5 +1562,58 @@ mod tests {
         *source.session.lock().await = Some(Box::new(stream));
         let batch = source.poll().await.expect("poll");
         assert_eq!(batch.messages.len(), 1);
+        let event: serde_json::Value =
+            serde_json::from_slice(&batch.messages[0].payload).expect("json payload");
+        assert_eq!(event["table"], "APP.T");
+        assert_eq!(event["after"]["ID"], 2);
+    }
+
+    #[tokio::test]
+    async fn given_only_skipped_rows_and_a_commit_when_polling_should_bind_the_database() {
+        let mut config = test_config();
+        config.tables = Some(vec!["APP.T".to_owned()]);
+        let source = OracleSource::new(1, config, None);
+        let script = vec![Ok(insert("APP.OTHER", "1.1.1", 1)), Ok(commit(1))];
+        let (stream, _) = ScriptedStream::new(script);
+        *source.session.lock().await = Some(Box::new(stream));
+        let batch = source.poll().await.expect("poll");
+        assert!(batch.messages.is_empty());
+        let saved = batch
+            .state
+            .expect("the commit moves the position")
+            .deserialize::<State>(CONNECTOR_NAME, 1)
+            .expect("state");
+        assert_eq!(saved.source_database.as_deref(), Some("PDB1"));
+    }
+
+    #[tokio::test]
+    async fn given_skipped_rows_without_a_commit_when_polling_should_still_bind_the_database() {
+        let mut config = test_config();
+        config.tables = Some(vec!["APP.T".to_owned()]);
+        let source = OracleSource::new(1, config, None);
+        let (stream, _) = ScriptedStream::new(vec![Ok(insert("APP.OTHER", "1.1.1", 1))]);
+        *source.session.lock().await = Some(Box::new(stream));
+        let batch = source.poll().await.expect("poll");
+        assert!(batch.messages.is_empty() && batch.state.is_none());
+        assert_eq!(
+            locked(&source.state).source_database.as_deref(),
+            Some("PDB1"),
+            "a reconnect must expect the database of the lost session"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_receive_error_when_polling_should_finish_dropping_the_session_before_returning()
+    {
+        let (stream, _) = ScriptedStream::new(vec![Err(StreamError::Protocol("lost".to_owned()))]);
+        let stream = stream.with_drop_delay(Duration::from_millis(300));
+        let dropped = stream.dropped();
+        let source = OracleSource::new(1, test_config(), None);
+        *source.session.lock().await = Some(Box::new(stream));
+        source.poll().await.expect_err("receive failure");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the teardown must end before the next attach can start"
+        );
     }
 }
