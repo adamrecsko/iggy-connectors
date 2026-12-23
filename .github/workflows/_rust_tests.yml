@@ -47,6 +47,12 @@ jobs:
           name: rust-test-build-${{ github.run_id }}
           path: ${{ runner.temp }}/rust-test-build
 
+      - name: Download test server
+        uses: actions/download-artifact@v8
+        with:
+          name: rust-test-server-${{ github.run_id }}
+          path: ${{ runner.temp }}/rust-test-server
+
       - name: Run test shard
         id: shard
         uses: ./.github/actions/rust/pre-merge

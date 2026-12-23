@@ -51,9 +51,8 @@ jobs:
           test-scope: ${{ inputs.test-scope }}
           save-cache: ${{ inputs.save-cache }}
 
-      # The test server travels through its cache instead.
       - name: Upload artifacts
-        if: inputs.task == 'test-build'
+        if: inputs.task == 'test-build' || inputs.task == 'test-server'
         uses: actions/upload-artifact@v7
         with:
           name: rust-${{ inputs.task }}-${{ github.run_id }}

@@ -184,38 +184,31 @@ runs:
       run: cargo build --locked
       shell: bash
 
-    # The tests start iggy-server built from apache/iggy at the core pin.
-    # Building it takes long, so the binary is cached by the core pin.
+    # A cache entry can disappear between jobs. Only the builder uses it,
+    # and shards take the pinned server from this run's artifacts.
     - name: Locate test server
       id: test-server
-      if: inputs.task == 'test-server' || inputs.task == 'test'
+      if: inputs.task == 'test-server'
       run: |
         server_dir=$(./scripts/build-test-server.sh --print-dir)
         echo "dir=$server_dir" >> "$GITHUB_OUTPUT"
         echo "key=${server_dir##*/}-${RUNNER_OS}-${RUNNER_ARCH}" >> "$GITHUB_OUTPUT"
       shell: bash
 
-    - name: Restore test server
-      id: test-server-cache
-      if: inputs.task == 'test-server' || inputs.task == 'test'
-      uses: actions/cache/restore@v6.1.0
+    - name: Cache test server
+      if: inputs.task == 'test-server'
+      uses: actions/cache@v6.1.0
       with:
         path: ${{ steps.test-server.outputs.dir }}
         key: ${{ steps.test-server.outputs.key }}
-        # The test-server job of the same run saved it.
-        fail-on-cache-miss: ${{ inputs.task == 'test' }}
 
-    - name: Build test server
-      if: inputs.task == 'test-server' && steps.test-server-cache.outputs.cache-hit != 'true'
-      run: ./scripts/build-test-server.sh
+    - name: Package test server
+      if: inputs.task == 'test-server'
+      run: |
+        ./scripts/build-test-server.sh
+        mkdir -p "$RUNNER_TEMP/rust-test-server"
+        tar --zstd -cf "$RUNNER_TEMP/rust-test-server/server.tar.zst" target/debug/iggy-server
       shell: bash
-
-    - name: Save test server
-      if: inputs.task == 'test-server' && steps.test-server-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v6.1.0
-      with:
-        path: ${{ steps.test-server.outputs.dir }}
-        key: ${{ steps.test-server.outputs.key }}
 
     - name: Warm coverage build cache
       if: inputs.task == 'test-cache'
@@ -354,7 +347,7 @@ runs:
         # Restore the runtime binaries last so every suite executes the same ones.
         tar --zstd -xf "$ARTIFACT_DIR/nextest.tar.zst"
         tar --zstd -xf "$ARTIFACT_DIR/runtime.tar.zst"
-        ./scripts/build-test-server.sh
+        tar --zstd -xf "$RUNNER_TEMP/rust-test-server/server.tar.zst"
         echo "Disk space before tests:"
         df -h /
         # The after-test report must survive a failing run: a full disk is one
