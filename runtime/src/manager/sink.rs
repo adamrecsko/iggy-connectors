@@ -306,13 +306,13 @@ impl SinkManager {
         };
 
         info!("Restarting sink connector: {key}");
-        self.stop_connector(key, metrics).await?;
-
+        // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_sink_config(key, None)
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SinkNotFound(key.to_string()))?;
+        self.stop_connector(key, metrics).await?;
 
         self.start_connector(key, &config, metrics, context).await?;
         info!("Sink connector: {key} restarted successfully.");

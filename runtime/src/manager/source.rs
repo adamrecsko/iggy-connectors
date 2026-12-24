@@ -353,13 +353,13 @@ impl SourceManager {
         };
 
         info!("Restarting source connector: {key}");
-        self.stop_connector(key, metrics).await?;
-
+        // Resolved before the stop, so a failed lookup leaves the connector running.
         let config = config_provider
             .get_source_config(key, None)
             .await
             .map_err(|e| RuntimeError::InvalidConfiguration(e.to_string()))?
             .ok_or_else(|| RuntimeError::SourceNotFound(key.to_string()))?;
+        self.stop_connector(key, metrics).await?;
 
         self.start_connector(key, &config, iggy_client, metrics, context)
             .await?;

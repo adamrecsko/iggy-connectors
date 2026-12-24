@@ -166,7 +166,7 @@ impl FileStateProvider {
         Ok(())
     }
 
-    async fn write_and_sync(mut tmp: fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    pub async fn write_and_sync(mut tmp: fs::File, bytes: &[u8]) -> std::io::Result<()> {
         tmp.write_all(bytes).await?;
         // Tokio can defer the final write error until flush, even when sync_data succeeds.
         tmp.flush().await?;
@@ -233,7 +233,7 @@ impl StateProvider for FileStateProvider {
     }
 }
 
-fn tmp_path_for(path: &Path) -> PathBuf {
+pub fn tmp_path_for(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
         .map_or_default(std::ffi::OsStr::to_os_string);

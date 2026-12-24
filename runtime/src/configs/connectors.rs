@@ -416,12 +416,16 @@ pub trait ConnectorsConfigProvider: Send + Sync {
     async fn set_active_sink_version(&self, key: &str, version: u64) -> Result<(), RuntimeError>;
     async fn set_active_source_version(&self, key: &str, version: u64) -> Result<(), RuntimeError>;
     async fn get_sink_configs(&self, key: &str) -> Result<Vec<SinkConfig>, RuntimeError>;
+    /// `None` reads the active version, the one that `get_active_configs`
+    /// returns for `key`.
     async fn get_sink_config(
         &self,
         key: &str,
         version: Option<u64>,
     ) -> Result<Option<SinkConfig>, RuntimeError>;
     async fn get_source_configs(&self, key: &str) -> Result<Vec<SourceConfig>, RuntimeError>;
+    /// `None` reads the active version, the one that `get_active_configs`
+    /// returns for `key`.
     async fn get_source_config(
         &self,
         key: &str,
