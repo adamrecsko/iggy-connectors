@@ -6494,6 +6494,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "simd-json",
  "testcontainers-modules",
  "tokio",
  "toml 1.2.3+spec-1.1.0",

@@ -61,8 +61,8 @@ impl Packed {
 
 /// The requests built from one `consume` call, plus what could not be turned into OTLP.
 #[derive(Debug)]
-pub struct Prepared {
-    pub requests: Vec<Packed>,
+pub struct Prepared<R = Vec<Packed>> {
+    pub requests: R,
     pub dropped: u64,
     /// The offset of the first dropped message, and why it was dropped.
     pub first_dropped: Option<(u64, Error)>,
