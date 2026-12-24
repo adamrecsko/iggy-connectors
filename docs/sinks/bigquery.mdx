@@ -58,7 +58,7 @@ The optional `emulator_endpoint` and `emulator_grpc_endpoint` must be supplied t
 
 In `mapped` mode, each payload must be a JSON object. Top-level fields map to table columns by name. Unknown fields are ignored. Required columns without defaults must have non-null values. Missing or null repeated columns become empty arrays.
 
-In `raw` mode, `payload_column` defaults to `payload`. A JSON column requires valid JSON. A STRING column requires text or UTF-8 bytes. A BYTES column accepts raw bytes from any payload type. Other required columns must have defaults.
+In `raw` mode, `payload_column` defaults to `payload`. A JSON column requires valid JSON. Text that repeats a key in an object is rewritten to keep only the last value, as `mapped` mode does, because BigQuery would keep the first. The rewrite also writes each number again, so `1.10` becomes `1.1` and a decimal with more digits than a 64-bit float holds is rounded. A STRING column requires text or UTF-8 bytes. A BYTES column accepts raw bytes from any payload type. Other required columns must have defaults.
 
 NUMERIC and BIGNUMERIC values must fit the declared precision and scale without rounding. Strings preserve decimal precision when JSON floating-point values cannot. INTERVAL and RANGE columns are unsupported.
 

@@ -21,9 +21,10 @@
 //! repeats in an object of up to 32 keys, and only the last value in a larger object. Readers
 //! then disagree: `get` returns the first copy, `serde_json` and most backends take the last, and
 //! Elasticsearch rejects the document. `to_owned_value` parses with simd-json and then keeps the
-//! last value of each repeated key.
+//! last value of each repeated key. `has_repeated_key` tells a caller that passes JSON text on
+//! unchanged whether the text needs that parse.
 
-use simd_json::{OwnedValue, owned};
+use simd_json::{Node, OwnedValue, owned};
 
 /// Parse `json` in place. A key that repeats in an object keeps its last value, at the position
 /// of that value.
@@ -38,6 +39,49 @@ pub fn to_owned_value(json: &mut [u8]) -> simd_json::Result<OwnedValue> {
     let mut value = simd_json::to_owned_value(json)?;
     keep_last_owned(&mut value);
     Ok(value)
+}
+
+/// Whether an object at any depth of `json` repeats a key.
+///
+/// The parse writes unescaped strings over its input, so it runs on a copy and `json` stays as
+/// it is for the caller to pass on. It fills simd-json's tape, which builds no value.
+///
+/// # Errors
+/// Returns a parse error if the input is not valid JSON.
+pub fn has_repeated_key(json: &[u8]) -> simd_json::Result<bool> {
+    let mut parsed = json.to_vec();
+    let tape = simd_json::to_tape(&mut parsed)?;
+    let nodes = tape.0.as_slice();
+    let mut keys = Vec::new();
+    Ok(nodes.iter().enumerate().any(|(index, node)| {
+        let Node::Object { len, .. } = *node else {
+            return false;
+        };
+        if len < 2 {
+            return false;
+        }
+        keys.clear();
+        keys.extend(object_keys(&nodes[index + 1..], len));
+        sorted_keys_repeat(&mut keys)
+    }))
+}
+
+/// The keys of an object of `len` fields, whose nodes start at `nodes`. A field is the node of
+/// its key and then the nodes of its value. An array or object says how many nodes follow its
+/// own, so the fields of a nested object are passed over.
+fn object_keys<'input>(nodes: &[Node<'input>], len: usize) -> impl Iterator<Item = &'input str> {
+    let mut next = 0;
+    (0..len).map_while(move |_| {
+        let Node::String(key) = *nodes.get(next)? else {
+            return None;
+        };
+        let nested = match *nodes.get(next + 1)? {
+            Node::Object { count, .. } | Node::Array { count, .. } => count,
+            Node::String(_) | Node::Static(_) => 0,
+        };
+        next += 2 + nested;
+        Some(key)
+    })
 }
 
 // The serde path of simd-json keeps the last value too, but it recurses through several calls
@@ -138,10 +182,14 @@ fn repeats_a_key<'k>(keys: impl Iterator<Item = &'k str>) -> bool {
         *slot = key;
         len += 1;
     }
-    let sorted = &mut sorted[..len];
+    sorted_keys_repeat(&mut sorted[..len])
+}
+
+/// Sorts `keys` and reports whether two of them are equal.
+fn sorted_keys_repeat(keys: &mut [&str]) -> bool {
     // Keys of different lengths compare as integers, so mixed keys rarely compare their bytes.
-    sorted.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-    sorted.windows(2).any(|pair| pair[0] == pair[1])
+    keys.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    keys.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 #[cfg(test)]
@@ -238,6 +286,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn given_repeated_key_at_any_depth_should_report_it() {
+        for json in [
+            r#"{"env":"staging","env":"prod"}"#,
+            r#"{"env":"staging","msg":"login","env":"prod"}"#,
+            r#"[1,{"k":1,"k":2}]"#,
+            r#"{"outer":{"list":[[{"k":1,"other":2,"k":3}]]}}"#,
+            // The repeat comes after a nested value, which the key scan has to pass over.
+            r#"{"a":{"x":1,"y":[2,{"z":3}]},"b":[4,5],"a":6}"#,
+            r#"{"":1,"":2}"#,
+            // The keys are equal only once the escape is read.
+            r#"{"a":1,"\u0061":2}"#,
+        ] {
+            assert_eq!(has_repeated_key(json.as_bytes()), Ok(true), "{json}");
+        }
+        // An object of more than 32 keys, which simd-json's value would hold without the repeat.
+        assert_eq!(has_repeated_key(&repeated_env(40)), Ok(true));
+    }
+
+    #[test]
+    fn given_no_repeated_key_should_report_none() {
+        for json in [
+            r#"{"env":"prod","msg":"login"}"#,
+            // The same key in two objects, and in an object and the one inside it.
+            r#"[{"k":1},{"k":2}]"#,
+            r#"{"k":{"k":{"k":1}}}"#,
+            r#"{"a":{"x":1},"b":{"x":2},"x":3}"#,
+            // A string value equal to a key, in an object and in an array inside it.
+            r#"{"k":"k","v":["k","v","k"]}"#,
+            r#"{"a":[{"b":1},"c"],"c":{"a":2},"b":3}"#,
+            r#"["x","x"]"#,
+            "{}",
+            r#""text""#,
+            "42",
+            "null",
+        ] {
+            assert_eq!(has_repeated_key(json.as_bytes()), Ok(false), "{json}");
+        }
+        let wide = format!(
+            "{{{}}}",
+            keys(SORTED_KEYS + 8)
+                .iter()
+                .map(|key| format!(r#""{key}":0"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(has_repeated_key(wide.as_bytes()), Ok(false));
+    }
+
+    // `to_owned_value` changes a document exactly when `has_repeated_key` reports a repeat.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "compares the result with the parse that keeps every copy of a key"
+    )]
+    fn given_any_document_should_report_a_repeat_only_when_the_parse_removes_a_key() {
+        for json in [
+            r#"{"a":1,"b":2,"a":3,"c":4,"a":5}"#,
+            r#"{"outer":{"k":1,"k":2},"list":[{"k":3,"k":4}]}"#,
+            r#"{"a":[{"k":1,"k":2},[{"k":3}],5],"b":{"k":8}}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"a":[{"k":1},[{"k":3}],5],"b":{"k":8}}"#,
+            r#"{"int":1,"neg":-2,"float":0.1,"nested":[1,"two",{"three":[null,{"four":4}]}]}"#,
+            "[]",
+        ] {
+            let every_copy =
+                simd_json::to_owned_value(&mut json.as_bytes().to_vec()).expect("valid JSON");
+            let last_copy = to_owned_value(&mut json.as_bytes().to_vec()).expect("valid JSON");
+            let removed = format!("{every_copy:?}") != format!("{last_copy:?}");
+
+            assert_eq!(has_repeated_key(json.as_bytes()), Ok(removed), "{json}");
+        }
+    }
+
     // Debug output names the variant, so `I64(1)` and `U64(1)` do not compare equal, and an
     // object of up to 32 keys prints in insertion order.
     #[test]
@@ -293,6 +415,7 @@ mod tests {
                 to_owned_value(&mut document.as_bytes().to_vec()).is_err(),
                 "{document}"
             );
+            assert!(has_repeated_key(document.as_bytes()).is_err(), "{document}");
         }
     }
 }

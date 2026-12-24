@@ -47,6 +47,7 @@ sdk/src/
 ├── api.rs              ConnectorStatus, ConnectorStats (feature = "api").
 ├── convert.rs          owned_value_into_serde_json / owned_value_to_serde_json (simd_json ⇄ serde_json bridge).
 ├── json.rs             to_owned_value: simd-json parse that keeps the last value of a repeated key.
+│                       has_repeated_key: whether JSON text that is passed on unparsed needs that parse.
 ├── log.rs              CallbackLayer for tracing across FFI.
 ├── retry.rs            retry_async + RetryPolicy, CircuitBreaker, HttpRetryMiddleware.
 ├── decoders/           One per schema: json, raw, text, proto, flatbuffer, avro.

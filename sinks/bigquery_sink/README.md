@@ -102,6 +102,8 @@ The payload is stored in `payload_column`. Every other table column is left to i
 | `STRING` | `Json` (serialized), `Text`, `Proto`, UTF-8 `Raw` |
 | `BYTES` | every payload type, as its raw bytes |
 
+A `Text`, `Proto` or `Raw` payload is written to a `JSON` column as the text it arrived in. When an object in it repeats a key, the text is written again with only the last value of that key, which is what a `Json` payload and `mapped` mode keep. BigQuery would keep the first. The rewrite also writes each number again, as those two paths do, so `1.10` becomes `1.1` and a decimal with more digits than a 64-bit float holds is rounded. A `STRING` or `BYTES` column stores the payload unchanged.
+
 ## Metadata Columns
 
 With `include_metadata = true` the table must contain these columns. A missing column fails `open()` with the DDL to add it.

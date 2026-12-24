@@ -513,6 +513,36 @@ async fn given_raw_mode_should_store_payload_column() {
     assert_eq!(payload.value(0), r#"{"a":1}"#);
 }
 
+// BigQuery keeps the first copy of a repeated key in a JSON column, and a `Json` payload and
+// `mapped` mode keep the last.
+#[tokio::test]
+async fn given_raw_mode_and_text_with_a_repeated_key_should_store_the_last_value() {
+    let fake = FakeBigQuery::start(r#"{"name":"payload","type":"JSON"}"#).await;
+    let sink = open_sink(&fake, "mode = \"raw\"\ninclude_metadata = false").await;
+    let text = |offset, payload: &str| ConsumedMessage {
+        payload: Payload::Text(payload.into()),
+        ..json_message(offset, "{}")
+    };
+    let messages = vec![
+        text(0, r#"{"env":"staging","env":"prod"}"#),
+        text(1, r#"{"env": "staging", "price": 1.10}"#),
+    ];
+    let metadata = MessagesMetadata {
+        schema: Schema::Text,
+        ..metadata()
+    };
+
+    sink.consume(&topic(), metadata, messages).await.unwrap();
+
+    let stored = fake.stored();
+    assert_eq!(stored.len(), 1);
+    let payload = stored[0].column(0).as_string::<i32>();
+    assert_eq!(payload.len(), 2);
+    assert_eq!(payload.value(0), r#"{"env":"prod"}"#);
+    // A payload that repeats no key keeps its text, and with it the digits of its numbers.
+    assert_eq!(payload.value(1), r#"{"env": "staging", "price": 1.10}"#);
+}
+
 #[tokio::test]
 async fn given_all_rows_rejected_locally_should_fail_the_batch() {
     let fake = FakeBigQuery::start(EVENTS_TABLE).await;

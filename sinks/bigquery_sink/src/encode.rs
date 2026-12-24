@@ -1117,9 +1117,7 @@ fn encode_raw(
 /// text that parses as JSON.
 fn raw_text(payload: Payload, kind: RawKind) -> Result<String, String> {
     let text = match payload {
-        Payload::Json(value) => {
-            return simd_json::to_string(&value).map_err(|e| format!("cannot serialize JSON: {e}"));
-        }
+        Payload::Json(value) => return json_text(&value),
         Payload::Text(text) | Payload::Proto(text) => text,
         Payload::Raw(bytes) => {
             String::from_utf8(bytes).map_err(|_| "raw payload is not valid UTF-8".to_owned())?
@@ -1132,11 +1130,21 @@ fn raw_text(payload: Payload, kind: RawKind) -> Result<String, String> {
         }
     };
     if kind == RawKind::Json {
-        let mut bytes = text.as_bytes().to_vec();
-        let _: simd_json::Tape<'_> = simd_json::to_tape(&mut bytes)
-            .map_err(|e| format!("payload is not valid JSON: {e}"))?;
+        let invalid = |e| format!("payload is not valid JSON: {e}");
+        // BigQuery keeps the first copy of a repeated key in a JSON column, and a `Json`
+        // payload and `mapped` mode keep the last. Only text that repeats a key is written
+        // again, so other text keeps the digits of its numbers.
+        if iggy_connector_sdk::json::has_repeated_key(text.as_bytes()).map_err(invalid)? {
+            let value = iggy_connector_sdk::json::to_owned_value(&mut text.into_bytes())
+                .map_err(invalid)?;
+            return json_text(&value);
+        }
     }
     Ok(text)
+}
+
+fn json_text(value: &OwnedValue) -> Result<String, String> {
+    simd_json::to_string(value).map_err(|e| format!("cannot serialize JSON: {e}"))
 }
 
 // ─── Metadata ────────────────────────────────────────────────────────────────
@@ -2210,6 +2218,60 @@ mod tests {
                 "{key:?}: estimate {} exceeds encoded {}",
                 estimated_headers_size(&msg),
                 encoded.len()
+            );
+        }
+    }
+
+    const REPEATED_ENV: &str = r#"{"env":"staging","n":1.10,"env":"prod"}"#;
+
+    #[test]
+    fn given_json_column_and_text_with_a_repeated_key_should_keep_the_last_value() {
+        for payload in [
+            Payload::Text(REPEATED_ENV.into()),
+            Payload::Proto(REPEATED_ENV.into()),
+            Payload::Raw(REPEATED_ENV.into()),
+        ] {
+            let schema = payload.schema();
+
+            let text = raw_text(payload, RawKind::Json);
+
+            assert_eq!(text.as_deref(), Ok(r#"{"n":1.1,"env":"prod"}"#), "{schema}");
+        }
+    }
+
+    // Writing the text again would change how its numbers are written, and round the long one.
+    #[test]
+    fn given_json_column_and_text_without_a_repeated_key_should_keep_the_text() {
+        let unchanged = r#"{ "env": "prod", "n": 1.10, "long": 0.12345678901234567890123, "exp": 1e2, "list": [{"env": 1}, {"env": 2}] }"#;
+        for payload in [
+            Payload::Text(unchanged.into()),
+            Payload::Proto(unchanged.into()),
+            Payload::Raw(unchanged.into()),
+        ] {
+            let schema = payload.schema();
+
+            let text = raw_text(payload, RawKind::Json);
+
+            assert_eq!(text.as_deref(), Ok(unchanged), "{schema}");
+        }
+    }
+
+    // A STRING column holds the payload as it arrived, which does not have to be JSON.
+    #[test]
+    fn given_string_column_and_text_with_a_repeated_key_should_keep_the_text() {
+        let text = raw_text(Payload::Text(REPEATED_ENV.into()), RawKind::String);
+
+        assert_eq!(text.as_deref(), Ok(REPEATED_ENV));
+    }
+
+    #[test]
+    fn given_json_column_and_text_that_is_not_json_should_reject_it() {
+        for invalid in ["not json", r#"{"env":"staging","env":}"#, ""] {
+            let text = raw_text(Payload::Text(invalid.into()), RawKind::Json);
+
+            assert!(
+                text.is_err_and(|reason| reason.starts_with("payload is not valid JSON")),
+                "{invalid}"
             );
         }
     }
